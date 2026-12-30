@@ -1,0 +1,55 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+src/*.egg-info/
+.eggs/
+build/
+dist/
+
+# Environment & secrets (never commit real .env files)
+.env
+.env.*
+!.env.example
+
+# Generated Odoo snapshots & local config
+odoo-catalog.json
+odoo-*.json
+odoo.conf
+
+# Local databases (SQLite test/scratch files)
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Tool caches & coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Logs & temp files
+*.log
+logs/
+*.tmp
+*.bak
+*.swp
+
+# Editor & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
