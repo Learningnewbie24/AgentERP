@@ -18,7 +18,7 @@ from agent_erp.agent.conversations import ConversationStore
 from agent_erp.database.database import get_engine, get_session_factory
 from agent_erp.database.models import ApprovalRequest, Base, Execution, User
 from agent_erp.integrations.odoo.client import CliError, OdooClient, discover_catalog
-from agent_erp.mcp.client import AgentERPMCPClient
+from agent_erp.mcp.manager import MCPConnection, MCPConnectionManager
 from agent_erp.tools.registry import TOOL_REGISTRY, list_domains, list_tools
 
 from .ui import THEME, print_approval_card, print_banner, print_step, render_observation_table
@@ -96,8 +96,10 @@ def _print_help() -> None:
     print(THEME.bold("\nSlash commands:"))
     commands = [
         ("/help", "Show this help message"),
-        ("/tools [domain]", "List registered tools (optionally filter by domain)"),
+        ("/tools [domain]", "List registered/discovered tools (optionally filter by domain)"),
         ("/inspect <tool>", "Show full schema & permissions for one tool"),
+        ("/connections", "Show MCP server connection status and discovered tool count"),
+        ("/refresh", "Re-discover tools dynamically from connected MCP server"),
         ("/sessions", "List saved conversations in PostgreSQL"),
         ("/resume <id>", "Switch to a saved conversation"),
         ("/new", "Start a new conversation"),
@@ -169,6 +171,7 @@ def _handle_slash(
     conversation_id: str,
     user_id: str,
     odoo_client: OdooClient | None,
+    mcp_manager: MCPConnectionManager | None,
     via_mcp: bool,
     debug: bool,
 ) -> tuple[bool, str, bool]:
@@ -187,13 +190,46 @@ def _handle_slash(
         debug = not debug
         print(f"  Debug trace: {'ON' if debug else 'OFF'}")
     elif cmd == "/tools":
-        _print_tools(arg or None)
-    elif cmd == "/inspect":
-        contract = TOOL_REGISTRY.get(arg)
-        if contract is None:
-            print(THEME.yellow(f"  Unknown tool: {arg}"))
+        if mcp_manager is None:
+            _print_tools(arg or None)
         else:
-            print(json.dumps(contract.to_dict(), ensure_ascii=False, indent=2))
+            discovered = mcp_manager.get_available_tools()
+            filtered = (
+                [t for t in discovered if arg.lower() in f"{t.title} {t.description} {t.name}".lower()]
+                if arg
+                else discovered
+            )
+            if not filtered:
+                print(THEME.yellow(f"  No discovered MCP tools matching '{arg}'."))
+            for t in sorted(filtered, key=lambda item: (item.connection_name, item.risk_level, item.name)):
+                badge = THEME.green("READ ") if t.is_read_only else THEME.yellow("WRITE")
+                print(f"  [{badge}] {t.name:<34} {THEME.dim(t.description[:56])}")
+    elif cmd == "/inspect":
+        if mcp_manager is None:
+            contract = TOOL_REGISTRY.get(arg)
+            if contract is None:
+                print(THEME.yellow(f"  Unknown tool: {arg}"))
+            else:
+                print(json.dumps(contract.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            tool = mcp_manager.get_tool(arg)
+            if tool is None:
+                print(THEME.yellow(f"  Unknown discovered MCP tool: {arg}"))
+            else:
+                print(
+                    json.dumps(
+                        {
+                            "name": tool.name,
+                            "title": tool.title,
+                            "connection": tool.connection_name,
+                            "risk_level": tool.risk_level,
+                            "description": tool.description,
+                            "input_schema": tool.llm_input_schema,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
     elif cmd == "/new":
         conv = store.create(user_id)
         conversation_id = conv.id
@@ -244,6 +280,18 @@ def _handle_slash(
             print(f"  {ex.id[:8]}  [{ex.state:<17}]  {ex.workflow_name}")
     elif cmd == "/status":
         _print_status(session_factory, odoo_client, via_mcp)
+    elif cmd == "/connections":
+        if mcp_manager is None:
+            print(f"  local  [direct]  target={config.odoo_url()}  tools={len(TOOL_REGISTRY)}")
+        else:
+            for conn in mcp_manager.list_connections():
+                print(f"  {conn['name']}  [{conn['status']}]  target={conn['target']}  tools={conn['tool_count']}")
+    elif cmd == "/refresh":
+        if mcp_manager is None:
+            print("  Direct mode uses local tool definitions (no MCP refresh needed).")
+        else:
+            tools = mcp_manager.discover_tools(force_refresh=True)
+            print(THEME.green(f"  Refreshed MCP discovery: {len(tools)} tools loaded."))
     else:
         print(THEME.yellow(f"  Unknown command '{cmd}'. Type /help for options."))
     return False, conversation_id, debug
@@ -263,7 +311,9 @@ def _build_runtime(args: argparse.Namespace):
     _ensure_users(session_factory, user_id, approver_id)
 
     odoo_client = None if via_mcp else _configured_client()
-    mcp_client = AgentERPMCPClient(config.mcp_url()) if via_mcp else None
+    mcp_manager = MCPConnectionManager([MCPConnection(name="odoo", target=config.mcp_url())]) if via_mcp else None
+    if mcp_manager is not None:
+        mcp_manager.discover_tools(force_refresh=True)
     model_name = getattr(args, "model", None) or config.ollama_model()
     base_url = getattr(args, "ollama_base_url", None) or config.ollama_base_url()
     llm = ChatOllama(model=model_name, base_url=base_url, temperature=0)
@@ -271,10 +321,10 @@ def _build_runtime(args: argparse.Namespace):
         session_factory,
         llm=llm,
         odoo_client=odoo_client,
-        mcp_client=mcp_client,
+        mcp_manager=mcp_manager,
         signing_key=signing_key,
     )
-    return agent, session_factory, odoo_client, via_mcp, user_id, approver_id, model_name
+    return agent, session_factory, odoo_client, mcp_manager, via_mcp, user_id, approver_id, model_name
 
 
 def _execute_turn(
@@ -361,7 +411,9 @@ def main(argv: list[str] | None = None) -> int:
             _write_catalog(catalog, output)
             return 0
 
-        agent, session_factory, odoo_client, via_mcp, user_id, approver_id, model_name = _build_runtime(args)
+        agent, session_factory, odoo_client, mcp_manager, via_mcp, user_id, approver_id, model_name = _build_runtime(
+            args
+        )
         store = agent.conversations
         debug = bool(getattr(args, "debug", False))
 
@@ -386,10 +438,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             conversation_id = store.create(user_id).id
 
+        discovered_count = len(agent.available_tools())
         print_banner(
             model=model_name,
             odoo_url=config.mcp_url() if via_mcp else config.odoo_url(),
-            tool_count=len(TOOL_REGISTRY),
+            tool_count=discovered_count,
             domain_count=len(list_domains()),
             mode="MCP" if via_mcp else "direct",
             session_id=conversation_id,
@@ -414,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
                     conversation_id=conversation_id,
                     user_id=user_id,
                     odoo_client=odoo_client,
+                    mcp_manager=mcp_manager,
                     via_mcp=via_mcp,
                     debug=debug,
                 )

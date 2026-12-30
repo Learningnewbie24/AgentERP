@@ -84,22 +84,83 @@ def print_step(kind: str, text: str, *, debug: bool = False) -> None:
         print(THEME.yellow(f"  ! {text}"))
 
 
+def _friendly_rows(arguments: dict[str, Any]) -> list[tuple[str, str]]:
+    """Convert raw write arguments into readable Field / Proposed Value rows."""
+    rows: list[tuple[str, str]] = []
+    computed_total = 0.0
+    has_total = False
+
+    for key, value in arguments.items():
+        if key == "approval_token":
+            continue
+        label = key.replace("_", " ").capitalize()
+        if key in {"lines", "moves"} and isinstance(value, list):
+            for idx, item in enumerate(value, start=1):
+                if isinstance(item, dict):
+                    parts = []
+                    qty = item.get("quantity", item.get("product_qty"))
+                    price = item.get("unit_price", item.get("price_unit"))
+                    if item.get("product_id") is not None:
+                        parts.append(f"product #{item['product_id']}")
+                    elif item.get("name"):
+                        parts.append(str(item["name"]))
+                    if qty is not None:
+                        parts.append(f"qty {qty}")
+                    if price is not None:
+                        parts.append(f"@ {price}")
+                    try:
+                        if qty is not None and price is not None:
+                            computed_total += float(qty) * float(price)
+                            has_total = True
+                    except (TypeError, ValueError):
+                        pass
+                    rows.append((f"Line {idx}", ", ".join(parts) or json.dumps(item)))
+                else:
+                    rows.append((f"Line {idx}", str(item)))
+        elif isinstance(value, bool):
+            rows.append((label, "Yes" if value else "No"))
+        elif isinstance(value, (dict, list)):
+            rows.append((label, json.dumps(value, ensure_ascii=False)))
+        else:
+            rows.append((label, str(value)))
+
+    if has_total:
+        rows.append(("Estimated total", f"{computed_total:,.2f}"))
+    return rows
+
+
 def print_approval_card(execution_id: str, approval: dict[str, Any]) -> None:
-    width = 64
+    width = 66
     border = "─" * width
+    tool_name = str(approval.get("tool_name", ""))
+    pretty_title = tool_name.replace("_", " ").capitalize()
+    arguments = approval.get("arguments", {}) or {}
+    rows = _friendly_rows(arguments)
+    label_width = min(20, max((len(k) for k, _ in rows), default=12))
+
     print()
     print(THEME.yellow(f"┌{border}┐"))
-    print(THEME.yellow("│") + THEME.bold(" ⚠  APPROVAL REQUIRED (write action)".ljust(width)) + THEME.yellow("│"))
-    print(THEME.yellow(f"├{border}┤"))
-    print(THEME.yellow("│") + f" Tool      : {approval.get('tool_name', '')}"[:width].ljust(width) + THEME.yellow("│"))
-    print(THEME.yellow("│") + f" Execution : {execution_id}"[:width].ljust(width) + THEME.yellow("│"))
     print(
-        THEME.yellow("│") + f" Approval  : {approval.get('approval_id', '')}"[:width].ljust(width) + THEME.yellow("│")
+        THEME.yellow("│")
+        + THEME.bold(f" ⚠  APPROVAL REQUIRED — {pretty_title}"[:width].ljust(width))
+        + THEME.yellow("│")
     )
     print(THEME.yellow(f"├{border}┤"))
-    arg_lines = json.dumps(approval.get("arguments", {}), ensure_ascii=False, indent=2).splitlines()
-    for line in arg_lines[:20]:
-        print(THEME.yellow("│") + f" {line}"[:width].ljust(width) + THEME.yellow("│"))
+    print(THEME.yellow("│") + f" Tool       : {tool_name}"[:width].ljust(width) + THEME.yellow("│"))
+    print(THEME.yellow("│") + f" Execution  : {execution_id}"[:width].ljust(width) + THEME.yellow("│"))
+    print(
+        THEME.yellow("│") + f" Approval   : {approval.get('approval_id', '')}"[:width].ljust(width) + THEME.yellow("│")
+    )
+    if rows:
+        print(THEME.yellow(f"├{border}┤"))
+        header = f" {'Field'.ljust(label_width)} | Proposed value"
+        print(THEME.yellow("│") + THEME.bold(header[:width].ljust(width)) + THEME.yellow("│"))
+        for label, value in rows[:20]:
+            line = f" {label.ljust(label_width)} | {value}"
+            print(THEME.yellow("│") + line[:width].ljust(width) + THEME.yellow("│"))
+    print(THEME.yellow(f"├{border}┤"))
+    note = " Draft / safe write only — will not confirm, post, or send."
+    print(THEME.yellow("│") + THEME.dim(note[:width].ljust(width)) + THEME.yellow("│"))
     print(THEME.yellow(f"└{border}┘"))
 
 

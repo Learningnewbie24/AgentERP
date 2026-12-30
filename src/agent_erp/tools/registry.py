@@ -730,7 +730,14 @@ _CONTRACTS: tuple[ToolContract, ...] = (
         ("hr_recruitment.write",),
         ("applicant_id",),
     ),
-    # --- HR (Employees, Departments, Attendance) ---
+    # --- HR (Users, Employees, Departments, Attendance) ---
+    _read(
+        "search_users",
+        "hr",
+        "Search Odoo user accounts (safe fields only: id, name, login, email, partner_id, company_id).",
+        {"query": _STR, "active_only": _BOOL, "limit": _LIMIT},
+        ("base.read",),
+    ),
     _read(
         "search_employees",
         "hr",

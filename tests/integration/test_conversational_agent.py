@@ -147,10 +147,12 @@ class ConversationalAgentTests(unittest.TestCase):
         self.assertEqual(_normalize_tool_name("`sales:create_draft_sales_order`"), "create_draft_sales_order")
 
     def test_limit_argument_is_clamped_to_schema_maximum(self):
-        from agent_erp.agent.assistant import _coerce_args
+        from agent_erp.agent.assistant import _coerce_args_from_schema
+        from agent_erp.tools.registry import TOOL_REGISTRY
 
-        self.assertEqual(_coerce_args("search_products", {"query": "", "limit": 100}), {"query": "", "limit": 50})
-        self.assertEqual(_coerce_args("search_products", {"query": "", "limit": 0}), {"query": "", "limit": 1})
+        schema = TOOL_REGISTRY["search_products"].input_schema
+        self.assertEqual(_coerce_args_from_schema(schema, {"query": "", "limit": 100}), {"query": "", "limit": 50})
+        self.assertEqual(_coerce_args_from_schema(schema, {"query": "", "limit": 0}), {"query": "", "limit": 1})
 
     def test_conversational_agent_read_via_mcp_server(self):
         from agent_erp.mcp.client import AgentERPMCPClient

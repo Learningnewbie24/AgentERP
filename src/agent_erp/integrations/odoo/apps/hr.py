@@ -32,6 +32,26 @@ EMPLOYEE_FIELDS = [
 ]
 DEPARTMENT_FIELDS = ["id", "name", "manager_id", "parent_id", "company_id", "active"]
 ATTENDANCE_FIELDS = ["id", "employee_id", "check_in", "check_out", "worked_hours"]
+USER_FIELDS = ["id", "name", "login", "email", "partner_id", "company_id", "active"]
+
+
+def search_users(
+    client: OdooClient,
+    *,
+    query: str = "",
+    active_only: bool = True,
+    limit: int = 20,
+) -> dict[str, Any]:
+    domain: list[Any] = []
+    if active_only:
+        domain.append(["active", "=", True])
+    if query.strip():
+        q = query.strip()
+        domain.extend(["|", ["name", "ilike", q], ["login", "ilike", q]])
+    if not domain:
+        domain = [["id", ">", 0]]
+    rows = search_read(client, "res.users", domain=domain, fields=USER_FIELDS, limit=bounded_limit(limit))
+    return {"tool": "search_users", "users": rows}
 
 
 def search_employees(

@@ -1,4 +1,4 @@
-"""Streamable HTTP MCP server exposing all registered AgentERP read and write tools."""
+"""Streamable HTTP MCP server exposing typed schemas and annotations for all 64 Odoo 20 tools."""
 
 from __future__ import annotations
 
@@ -6,22 +6,41 @@ import logging
 from typing import Any
 
 from mcp.server import MCPServer
+from mcp.types import ToolAnnotations
 
 from agent_erp.integrations.odoo.client import OdooClient
 from agent_erp.integrations.odoo.purchase import create_draft_purchase_order, validate_draft_purchase_arguments
 from agent_erp.security.approval_context import TOOL_VERSION, validate_approval_token
 from agent_erp.tools.executor import WRITE_HANDLERS, execute_tool
-from agent_erp.tools.registry import TOOL_REGISTRY
+from agent_erp.tools.registry import TOOL_REGISTRY, ToolContract
+from agent_erp.tools.schemas import PurchaseOrderLine, build_tool_signature
 
 LOGGER = logging.getLogger("agent-erp.mcp")
 
 
-def _register_read_tool(server: MCPServer, odoo_client: OdooClient, catalog: dict[str, Any] | None, name: str) -> None:
-    contract = TOOL_REGISTRY[name]
+def _annotations_for(contract: ToolContract) -> ToolAnnotations:
+    is_read = contract.risk_level == "read"
+    return ToolAnnotations(
+        title=f"{contract.erp_domain}: {contract.name}",
+        read_only_hint=is_read,
+        destructive_hint=False,
+        idempotent_hint=is_read or contract.name == "create_draft_purchase_order",
+        open_world_hint=False,
+    )
 
-    def read_wrapper(arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+
+def _register_typed_read_tool(
+    server: MCPServer,
+    odoo_client: OdooClient,
+    catalog: dict[str, Any] | None,
+    contract: ToolContract,
+) -> None:
+    name = contract.name
+
+    def read_wrapper(**kwargs: Any) -> dict[str, Any]:
+        arguments = {k: v for k, v in kwargs.items() if v is not None}
         try:
-            result = execute_tool(odoo_client, name, arguments or {}, catalog=catalog)
+            result = execute_tool(odoo_client, name, arguments, catalog=catalog)
             LOGGER.info("MCP read completed tool=%s", name)
             return result
         except Exception as error:
@@ -30,18 +49,26 @@ def _register_read_tool(server: MCPServer, odoo_client: OdooClient, catalog: dic
 
     read_wrapper.__name__ = name
     read_wrapper.__doc__ = contract.description
-    server.tool(name=name, description=contract.description)(read_wrapper)
+    read_wrapper.__signature__ = build_tool_signature(contract, include_approval_token=False)  # type: ignore[attr-defined]
+    server.tool(
+        name=name,
+        title=f"{contract.erp_domain}: {name}",
+        description=f"[{contract.erp_domain}] {contract.description}",
+        annotations=_annotations_for(contract),
+    )(read_wrapper)
 
 
-def _register_generic_write_tool(
+def _register_typed_write_tool(
     server: MCPServer,
     odoo_client: OdooClient,
     signing_key: str,
-    name: str,
+    contract: ToolContract,
 ) -> None:
-    contract = TOOL_REGISTRY[name]
+    name = contract.name
 
-    def write_wrapper(approval_token: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def write_wrapper(**kwargs: Any) -> dict[str, Any]:
+        approval_token = str(kwargs.pop("approval_token", ""))
+        arguments = {k: v for k, v in kwargs.items() if v is not None}
         try:
             result = execute_tool(
                 odoo_client,
@@ -61,7 +88,13 @@ def _register_generic_write_tool(
 
     write_wrapper.__name__ = name
     write_wrapper.__doc__ = contract.description
-    server.tool(name=name, description=contract.description)(write_wrapper)
+    write_wrapper.__signature__ = build_tool_signature(contract, include_approval_token=True)  # type: ignore[attr-defined]
+    server.tool(
+        name=name,
+        title=f"{contract.erp_domain}: {name}",
+        description=f"[{contract.erp_domain}] {contract.description}",
+        annotations=_annotations_for(contract),
+    )(write_wrapper)
 
 
 def build_mcp_server(
@@ -74,20 +107,24 @@ def build_mcp_server(
     server = MCPServer(
         "AgentERP",
         version=TOOL_VERSION,
-        instructions="Registered, approved AgentERP operations only. Every write requires a signed approval token.",
+        instructions="Registered, approved AgentERP Odoo 20 tools. Every write requires a signed approval_token.",
         log_level="INFO",
     )
 
+    po_contract = TOOL_REGISTRY["create_draft_purchase_order"]
+
     @server.tool(
         name="create_draft_purchase_order",
-        description="Create or verify one approved draft purchase order. No confirmation or vendor transmission.",
+        title="purchasing: create_draft_purchase_order",
+        description=f"[purchasing] {po_contract.description}",
+        annotations=_annotations_for(po_contract),
     )
     def create_draft_purchase_order_tool(
         approval_token: str,
         vendor_id: int,
         company_id: int,
         currency_id: int,
-        lines: list[dict[str, Any]],
+        lines: list[PurchaseOrderLine],
         date_planned: str | None = None,
         warehouse_id: int | None = None,
     ) -> dict[str, Any]:
@@ -95,7 +132,7 @@ def build_mcp_server(
             "vendor_id": vendor_id,
             "company_id": company_id,
             "currency_id": currency_id,
-            "lines": lines,
+            "lines": [line.model_dump() if isinstance(line, PurchaseOrderLine) else line for line in lines],
         }
         if date_planned is not None:
             arguments["date_planned"] = date_planned
@@ -128,9 +165,9 @@ def build_mcp_server(
             if name == "create_draft_purchase_order":
                 continue
             if contract.risk_level == "read":
-                _register_read_tool(server, odoo_client, catalog, name)
+                _register_typed_read_tool(server, odoo_client, catalog, contract)
             elif name in WRITE_HANDLERS:
-                _register_generic_write_tool(server, odoo_client, signing_key, name)
+                _register_typed_write_tool(server, odoo_client, signing_key, contract)
 
     return server
 

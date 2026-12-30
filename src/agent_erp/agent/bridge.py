@@ -12,6 +12,7 @@ from agent_erp.approvals.engine import ApprovalEngine
 from agent_erp.database.models import Operation, ToolInvocation
 from agent_erp.execution.manager import ExecutionManager
 from agent_erp.integrations.odoo.client import OdooClient
+from agent_erp.mcp.manager import MCPConnectionManager
 from agent_erp.security.approval_context import issue_approval_token, operation_key
 from agent_erp.tools.executor import execute_tool
 from agent_erp.tools.registry import TOOL_REGISTRY
@@ -26,7 +27,8 @@ class AgentExecutionBridge:
         self,
         session_factory: sessionmaker[Session],
         *,
-        odoo_client: OdooClient,
+        odoo_client: OdooClient | None = None,
+        mcp_manager: MCPConnectionManager | None = None,
         signing_key: str,
         catalog: dict[str, Any] | None = None,
         planner: PlannerFn | None = None,
@@ -35,6 +37,7 @@ class AgentExecutionBridge:
     ) -> None:
         self.session_factory = session_factory
         self.odoo_client = odoo_client
+        self.mcp_manager = mcp_manager
         self.signing_key = signing_key
         self.catalog = catalog
         self.planner = planner
@@ -44,9 +47,17 @@ class AgentExecutionBridge:
 
     def _compile_graph(self, execution_id: str, requesting_user_id: str):
         def read_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if self.mcp_manager is not None:
+                return self.mcp_manager.call_tool(tool_name, arguments)
+            if self.odoo_client is None:
+                raise RuntimeError("Neither MCP manager nor Odoo client is configured.")
             return execute_tool(self.odoo_client, tool_name, arguments, catalog=self.catalog)
 
         def write_tool(tool_name: str, arguments: dict[str, Any], approval_token: str) -> dict[str, Any]:
+            if self.mcp_manager is not None:
+                return self.mcp_manager.call_tool(tool_name, arguments, approval_token=approval_token)
+            if self.odoo_client is None:
+                raise RuntimeError("Neither MCP manager nor Odoo client is configured.")
             return execute_tool(
                 self.odoo_client,
                 tool_name,

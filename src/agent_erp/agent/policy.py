@@ -1,4 +1,4 @@
-"""Deterministic policy checks for AgentERP tool calls."""
+"""Deterministic policy checks for AgentERP tool calls (static or dynamically discovered via MCP)."""
 
 from __future__ import annotations
 
@@ -16,10 +16,13 @@ def evaluate_policy(
     allowed_tools: list[str],
     user_request: str = "",
     retrieved_records: list[dict[str, Any]] | None = None,
+    requires_approval_override: bool | None = None,
+    required_arguments_override: list[str] | None = None,
+    tool_version_override: str | None = None,
 ) -> dict[str, Any]:
     """Validate whether a proposed tool invocation is allowed and whether approval is required."""
     contract = TOOL_REGISTRY.get(tool_name)
-    if contract is None:
+    if contract is None and requires_approval_override is None:
         return {"allowed": False, "requires_approval": False, "reason": f"Unregistered tool: {tool_name}"}
     if tool_name not in allowed_tools:
         return {
@@ -34,7 +37,12 @@ def evaluate_policy(
         for record in retrieved_records:
             injection_hits.extend(detect_prompt_injection(str(record)))
 
-    requires_approval = contract.risk_level == "write"
+    if requires_approval_override is not None:
+        requires_approval = requires_approval_override
+    else:
+        assert contract is not None
+        requires_approval = contract.risk_level == "write"
+
     if injection_hits and requires_approval:
         return {
             "allowed": False,
@@ -43,7 +51,12 @@ def evaluate_policy(
             "injection_detected": True,
         }
 
-    missing = [key for key in contract.input_schema.get("required", []) if key not in arguments]
+    required_fields = (
+        required_arguments_override
+        if required_arguments_override is not None
+        else (contract.input_schema.get("required", []) if contract is not None else [])
+    )
+    missing = [key for key in required_fields if key not in arguments]
     if missing:
         return {
             "allowed": False,
@@ -55,8 +68,8 @@ def evaluate_policy(
     return {
         "allowed": True,
         "requires_approval": requires_approval,
-        "risk_level": contract.risk_level,
-        "tool_version": contract.version,
+        "risk_level": "write" if requires_approval else "read",
+        "tool_version": tool_version_override or (contract.version if contract is not None else "1.0.0"),
         "injection_detected": bool(injection_hits),
         "reason": "ok",
     }

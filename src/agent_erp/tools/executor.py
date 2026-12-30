@@ -65,6 +65,7 @@ def _build_read_handlers(catalog: dict[str, Any] | None) -> dict[str, Handler]:
         "search_open_positions": recruitment.search_open_positions,
         "search_applicants": recruitment.search_applicants,
         "get_applicant": recruitment.get_applicant,
+        "search_users": hr.search_users,
         "search_employees": hr.search_employees,
         "get_employee": hr.get_employee,
         "list_departments": hr.list_departments,
