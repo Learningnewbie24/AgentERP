@@ -16,13 +16,10 @@ class PurchaseOrder(models.Model):
         index=True,
     )
 
-    _sql_constraints = [
-        (
-            "agent_erp_operation_key_unique",
-            "unique(x_agent_erp_operation_key)",
-            "An AgentERP operation key may create only one purchase order.",
-        )
-    ]
+    _agent_erp_operation_key_unique = models.Constraint(
+        "unique(x_agent_erp_operation_key)",
+        "An AgentERP operation key may create only one purchase order.",
+    )
 
     @api.model_create_multi
     def create(self, vals_list):

@@ -218,3 +218,14 @@ class TurnGateRemovalTests(unittest.TestCase):
         self.assertEqual(out["status"], "AWAITING_APPROVAL")
         self.assertEqual(out["approval"]["tool_name"], "update_contact")
         self.assertEqual(out["approval"]["arguments"], {"contact_id": 5, "email": "bob@example.com"})
+
+
+class OdooAddonConstraintTests(unittest.TestCase):
+    def test_purchase_order_addon_uses_models_constraint_not_sql_constraints(self):
+        from pathlib import Path
+
+        source = Path("odoo_addons/agent_erp_idempotency/models/purchase_order.py").read_text(encoding="utf-8")
+        self.assertNotIn("_sql_constraints", source)
+        self.assertIn("models.Constraint(", source)
+        self.assertIn("unique(x_agent_erp_operation_key)", source)
+
