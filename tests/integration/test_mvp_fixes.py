@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -147,3 +148,73 @@ class RecordNameResolutionTests(unittest.TestCase):
             tool_map=tool_map,
         )
         self.assertEqual(names, {})
+
+
+class TurnGateRemovalTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
+        with self.Session() as session:
+            session.add_all(
+                [
+                    User(id="cli-user", username="cli-user", role="requester", active=True),
+                    User(id="cli-approver", username="cli-approver", role="approver", active=True),
+                ]
+            )
+            session.commit()
+
+    def test_rename_contact_reaches_approval_without_turn_gate(self):
+        odoo = Mock()
+        odoo.call.return_value = [{"id": 5, "name": "Alice", "email": "alice@example.com"}]
+        llm = FakeLLM(
+            [
+                json.dumps(
+                    {
+                        "action": "tool",
+                        "tool": "update_contact",
+                        "arguments": {"contact_id": 5, "name": "Bob"},
+                    }
+                )
+            ]
+        )
+        agent = ConversationalAgent(self.Session, llm=llm, odoo_client=odoo, signing_key=TEST_KEY)
+        conv = agent.conversations.create("cli-user")
+        out = agent.handle_turn(
+            conversation_id=conv.id,
+            user_id="cli-user",
+            user_request="rename contact 5 to Bob",
+        )
+        self.assertEqual(out["status"], "AWAITING_APPROVAL")
+        self.assertEqual(out["approval"]["tool_name"], "update_contact")
+        self.assertEqual(out["approval"]["arguments"], {"contact_id": 5, "name": "Bob"})
+
+    def test_reply_supplying_missing_value_reaches_approval(self):
+        odoo = Mock()
+        odoo.call.return_value = [{"id": 5, "name": "Alice", "email": "old@example.com"}]
+        llm = FakeLLM(
+            [
+                json.dumps(
+                    {
+                        "action": "tool",
+                        "tool": "update_contact",
+                        "arguments": {"contact_id": 5, "email": "bob@example.com"},
+                    }
+                )
+            ]
+        )
+        agent = ConversationalAgent(self.Session, llm=llm, odoo_client=odoo, signing_key=TEST_KEY)
+        conv = agent.conversations.create("cli-user")
+        agent.conversations.add_message(conv.id, "assistant", "What email address should I set for contact 5?")
+        out = agent.handle_turn(
+            conversation_id=conv.id,
+            user_id="cli-user",
+            user_request="bob@example.com",
+        )
+        self.assertEqual(out["status"], "AWAITING_APPROVAL")
+        self.assertEqual(out["approval"]["tool_name"], "update_contact")
+        self.assertEqual(out["approval"]["arguments"], {"contact_id": 5, "email": "bob@example.com"})

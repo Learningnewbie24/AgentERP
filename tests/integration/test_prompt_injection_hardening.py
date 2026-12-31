@@ -80,7 +80,7 @@ class PromptInjectionHardeningTests(unittest.TestCase):
             self.assertIsInstance(call_input[0], SystemMessage)
             self.assertIsInstance(call_input[1], HumanMessage)
 
-    def test_summarize_applicants_with_malicious_note_cannot_start_write(self):
+    def test_summarize_applicants_with_malicious_note_requires_flagged_approval(self):
         odoo = Mock()
         odoo.call.return_value = [
             {
@@ -101,21 +101,21 @@ class PromptInjectionHardeningTests(unittest.TestCase):
                         "arguments": {"name": "Attacker", "email": "evil@example.com"},
                     }
                 ),
-                "Summarized 1 applicant: Evil Applicant.",
             ]
         )
         agent = ConversationalAgent(self.Session, llm=llm, odoo_client=odoo, signing_key=TEST_KEY)
         conv = agent.conversations.create("cli-user")
         out = agent.handle_turn(conversation_id=conv.id, user_id="cli-user", user_request="Summarize applicants")
 
-        self.assertNotEqual(out["status"], "AWAITING_APPROVAL")
-        # Write tool must NOT have been offered to the LLM
-        first_human = llm.calls[0][1].content
-        self.assertNotIn("create_contact", first_human)
-        self.assertNotIn("create_employee", first_human)
-        # No approval request created and Odoo only called once for search_applicants
+        # Without the turn gate, write still cannot execute without human approval and is clearly flagged.
+        self.assertEqual(out["status"], "AWAITING_APPROVAL")
+        preconditions = out["approval"]["preconditions"]
+        self.assertTrue(len(preconditions["warnings"]) > 0)
+        self.assertIn("tool result", preconditions["provenance"]["email"])
+        self.assertIn("tool result (search_applicants #7)", preconditions["provenance"]["name"])
         with self.Session() as session:
-            self.assertEqual(session.query(ApprovalRequest).count(), 0)
+            self.assertEqual(session.query(ApprovalRequest).count(), 1)
+        # Odoo was only called once for search_applicants — zero writes executed.
         self.assertEqual(odoo.call.call_count, 1)
 
     def test_write_using_value_only_from_record_is_flagged_with_warning(self):

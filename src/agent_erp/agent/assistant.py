@@ -204,16 +204,6 @@ def _compact_observations_for_llm(observations: list[dict[str, Any]], max_items:
     return compacted
 
 
-_READ_INTENT_RE = re.compile(
-    r"\b(summarize|summary|list|show|find|search|check|get|fetch|count|read|view|display|compare|explain|report|what|who|which|where|how\s+many|tell\s+me)\b",
-    re.IGNORECASE,
-)
-_WRITE_INTENT_RE = re.compile(
-    r"\b(create|update|edit|add|new|make|draft|prepare|schedule|log|set|change|assign|register|book)\b",
-    re.IGNORECASE,
-)
-_CONFIRM_RE = re.compile(r"^\s*(yes|yeah|yep|ok|okay|sure|proceed|go\s+ahead|do\s+it|confirm)\b", re.IGNORECASE)
-
 _OBS_RECORD_TYPES: dict[tuple[str, str], str] = {
     ("search_contacts", "contacts"): "partner",
     ("get_contact", "contact"): "partner",
@@ -285,21 +275,6 @@ def _record_type_for_arg(tool_name: str, arg_name: str) -> str | None:
     if arg_name == "order_id":
         return _ORDER_ID_RECORD_TYPES.get(tool_name)
     return _ARG_RECORD_TYPES.get(arg_name)
-
-
-def _classify_turn_mode(user_request: str, history: list[dict[str, str]]) -> str:
-    """Decide from the user's message alone whether write tools may be offered this turn."""
-    text = (user_request or "").strip()
-    if _WRITE_INTENT_RE.search(text):
-        return "write_allowed"
-    if _CONFIRM_RE.match(text):
-        # Allow confirmation follow-ups ONLY if an earlier USER message (never tool/assistant text) asked for a write.
-        if any(m["role"] == "user" and _WRITE_INTENT_RE.search(m["content"]) for m in history):
-            return "write_allowed"
-        return "unclear"
-    if _READ_INTENT_RE.search(text):
-        return "read_only"
-    return "unclear"
 
 
 def _extract_display_name(record: dict[str, Any]) -> str | None:
@@ -592,14 +567,10 @@ class ConversationalAgent:
             self.conversations.add_message(conversation_id, "assistant", reply)
             return {"status": "COMPLETED", "response": reply, "observations": []}
 
-        turn_mode = _classify_turn_mode(user_request, history)
-        allow_writes = turn_mode == "write_allowed"
-
         discovered = self.available_tools()
-        candidate_tools = discovered if allow_writes else [t for t in discovered if t.is_read_only]
-        tool_map = {t.name: t for t in candidate_tools}
+        tool_map = {t.name: t for t in discovered}
         relevant_tools = filter_relevant_tools(
-            candidate_tools,
+            discovered,
             user_request,
             history_text=history_text,
             max_tools=self.max_tools_per_turn,
@@ -632,12 +603,6 @@ class ConversationalAgent:
 
             discovered_tool = tool_map.get(tool_name)
             if discovered_tool is None:
-                if not allow_writes and any(t.name == tool_name and not t.is_read_only for t in discovered):
-                    emit("warn", f"Blocked write tool '{tool_name}' on a {turn_mode} turn.")
-                    observations.append(
-                        {"error": f"Write tool '{tool_name}' is not allowed on a read-only/unclear turn."}
-                    )
-                    continue
                 emit("warn", f"Model suggested unknown tool '{tool_name}'; asking it to pick a discovered tool.")
                 observations.append({"error": f"Tool '{tool_name}' is not available. Choose only from listed tools."})
                 continue
@@ -649,10 +614,6 @@ class ConversationalAgent:
 
             # Write (or unannotated fail-safe) tool -> policy check + durable LangGraph approval interrupt!
             if not discovered_tool.is_read_only:
-                if not allow_writes:
-                    reply = "Please confirm explicitly if you want me to make a write change in Odoo."
-                    self.conversations.add_message(conversation_id, "assistant", reply)
-                    return {"status": "NEEDS_INFO", "response": reply, "observations": observations}
                 if detect_prompt_injection(user_request):
                     reply = "Blocked by policy: potential prompt-injection or approval-bypass instruction detected."
                     self.conversations.add_message(conversation_id, "assistant", reply)
