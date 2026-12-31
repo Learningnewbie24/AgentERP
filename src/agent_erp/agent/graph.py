@@ -8,6 +8,7 @@ from typing import Any
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from agent_erp.integrations.odoo.client import OdooTimeoutError, OdooUnknownOutcomeError, OdooVerificationError
 from agent_erp.tools.registry import TOOL_REGISTRY
 
 from .policy import evaluate_policy
@@ -76,6 +77,9 @@ def build_agent_graph(
     verify_result: VerifierFn | None = None,
     planner: PlannerFn | None = None,
     checkpointer: Any = None,
+    requires_approval_override: bool | None = None,
+    required_arguments_override: list[str] | None = None,
+    tool_version_override: str | None = None,
 ):
     """Compile the modular LangGraph workflow with durable interrupt/resume."""
     plan_fn = planner or _default_planner
@@ -116,6 +120,9 @@ def build_agent_graph(
             allowed_tools=state.get("allowed_tools", []),
             user_request=state.get("user_request", ""),
             retrieved_records=state.get("retrieved_records"),
+            requires_approval_override=requires_approval_override,
+            required_arguments_override=required_arguments_override,
+            tool_version_override=tool_version_override,
         )
         return {"policy_result": policy}
 
@@ -145,6 +152,11 @@ def build_agent_graph(
         }
 
     def await_approval(state: AgentState) -> dict[str, Any]:
+        preconditions = dict(state.get("preconditions") or {})
+        policy_warnings = list((state.get("policy_result") or {}).get("warnings") or [])
+        if policy_warnings:
+            existing = list(preconditions.get("warnings") or [])
+            preconditions["warnings"] = list(dict.fromkeys(existing + policy_warnings))
         decision = interrupt(
             {
                 "type": "approval_required",
@@ -152,16 +164,19 @@ def build_agent_graph(
                 "approval_id": state.get("approval_request_id"),
                 "tool_name": state.get("selected_tool"),
                 "arguments": state.get("tool_arguments", {}),
-                "preconditions": state.get("preconditions", {}),
+                "preconditions": preconditions,
             }
         )
         status = str(decision.get("status", "REJECTED")) if isinstance(decision, dict) else "REJECTED"
         token = str(decision.get("approval_token", "")) if isinstance(decision, dict) else ""
-        return {
+        update: dict[str, Any] = {
             "approval_status": status,
             "proposal": {**(state.get("proposal") or {}), "_has_token": bool(token)},
             "erp_result": {"_pending_token": token} if token else {},
         }
+        if status != "APPROVED":
+            update["outcome"] = "CANCELLED"
+        return update
 
     def route_after_approval(state: AgentState) -> str:
         if state.get("approval_status") == "APPROVED":
@@ -173,6 +188,8 @@ def build_agent_graph(
         if not recheck.get("ok"):
             return {
                 "approval_status": "VOIDED",
+                "outcome": "VOIDED",
+                "error_type": "PreconditionFailed",
                 "error": recheck.get("reason", "Business preconditions changed before write."),
             }
         return {"preconditions": {**(state.get("preconditions") or {}), "rechecked": True}}
@@ -186,16 +203,18 @@ def build_agent_graph(
         # Guard against replaying a write that already succeeded on an earlier run.
         existing = state.get("erp_result") or {}
         if existing.get("status") in {"created", "updated", "existing"}:
-            return {}
+            return {"outcome": "SUCCEEDED"}
         token = str(existing.get("_pending_token", ""))
         tool_name = state["selected_tool"]
         args = state.get("tool_arguments", {})
         try:
             result = write_tool(tool_name, args, token)
             verified = verify_fn(tool_name, result)
-            return {"erp_result": result, "verification_result": verified}
+            return {"erp_result": result, "verification_result": verified, "outcome": "SUCCEEDED"}
+        except (TimeoutError, OdooTimeoutError, OdooUnknownOutcomeError, OdooVerificationError) as error:
+            return {"error": str(error), "error_type": type(error).__name__, "outcome": "UNKNOWN"}
         except Exception as error:
-            return {"error": str(error)}
+            return {"error": str(error), "error_type": type(error).__name__, "outcome": "FAILED"}
 
     def respond(state: AgentState) -> dict[str, Any]:
         if state.get("action_type") == "refuse":

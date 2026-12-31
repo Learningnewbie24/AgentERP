@@ -112,14 +112,15 @@ class DynamicMCPTests(unittest.TestCase):
     def test_friendly_approval_card_rows_compute_total(self):
         from agent_erp.cli.ui import _friendly_rows
 
-        rows = dict(
-            _friendly_rows(
+        rows = {
+            label: value
+            for label, value, _note in _friendly_rows(
                 {
                     "vendor_id": 10,
                     "lines": [{"product_id": 5, "quantity": 5, "unit_price": 50000}],
                 }
             )
-        )
+        }
         self.assertEqual(rows["Vendor id"], "10")
         self.assertIn("product #5", rows["Line 1"])
         self.assertEqual(rows["Estimated total"], "250,000.00")

@@ -5,13 +5,21 @@ from __future__ import annotations
 import json
 import os
 import sys
+import textwrap
 from typing import Any
+
+from agent_erp.agent.prompting import strip_control_chars
 
 
 def _supports_color() -> bool:
     if os.environ.get("NO_COLOR"):
         return False
     return sys.stdout.isatty()
+
+
+def _safe(text: Any) -> str:
+    """Sanitize untrusted ERP text so ANSI escapes or control chars cannot alter the terminal."""
+    return strip_control_chars(str(text))
 
 
 class Theme:
@@ -58,10 +66,10 @@ def print_banner(
     title = " AgentERP · Odoo 20 Autonomous Assistant"
     print(THEME.cyan("│") + THEME.bold(title.ljust(width)) + THEME.cyan("│"))
     rows = [
-        f" Model    : {model}",
-        f" Odoo     : {odoo_url}",
-        f" Tools    : {tool_count} explicit tools across {domain_count} domains ({mode})",
-        f" Session  : {session_id}",
+        f" Model    : {_safe(model)}",
+        f" Odoo     : {_safe(odoo_url)}",
+        f" Tools    : {tool_count} explicit tools across {domain_count} domains ({_safe(mode)})",
+        f" Session  : {_safe(session_id)}",
         " Commands : /help  /tools  /sessions  /status  /exit",
     ]
     for row in rows:
@@ -70,30 +78,55 @@ def print_banner(
 
 
 def print_step(kind: str, text: str, *, debug: bool = False) -> None:
+    clean = _safe(text)
     if kind == "thinking":
         if debug:
-            print(THEME.dim(f"  · {text}"))
+            print(THEME.dim(f"  · {clean}"))
         return
     if kind == "tool_start":
-        print(THEME.dim(f"  ⚙ {text}"))
+        print(THEME.dim(f"  ⚙ {clean}"))
     elif kind == "tool_done":
-        print(THEME.green(f"  ✓ {text}"))
+        print(THEME.green(f"  ✓ {clean}"))
     elif kind == "tool_error":
-        print(THEME.red(f"  ✗ {text}"))
+        print(THEME.red(f"  ✗ {clean}"))
     elif kind == "warn":
-        print(THEME.yellow(f"  ! {text}"))
+        print(THEME.yellow(f"  ! {clean}"))
 
 
-def _friendly_rows(arguments: dict[str, Any]) -> list[tuple[str, str]]:
-    """Convert raw write arguments into readable Field / Proposed Value rows."""
-    rows: list[tuple[str, str]] = []
+def _wrap_card_line(text: str, width: int) -> list[str]:
+    safe = _safe(text)
+    paragraphs = safe.split("\n")
+    out: list[str] = []
+    for para in paragraphs:
+        if not para:
+            out.append("")
+            continue
+        out.extend(textwrap.wrap(para, width=width, break_long_words=True, break_on_hyphens=False) or [""])
+    return out
+
+
+def _friendly_rows(
+    arguments: dict[str, Any],
+    *,
+    resolved_names: dict[str, str] | None = None,
+    previous_values: dict[str, Any] | None = None,
+    provenance: dict[str, str] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Build (label, formatted_value, provenance_note) rows — never drops or truncates any argument."""
+    names = resolved_names or {}
+    prev = previous_values or {}
+    prov = provenance or {}
+    rows: list[tuple[str, str, str]] = []
     computed_total = 0.0
     has_total = False
 
     for key, value in arguments.items():
         if key == "approval_token":
             continue
-        label = key.replace("_", " ").capitalize()
+        label = _safe(key.replace("_", " ").capitalize())
+        source = prov.get(key, "")
+        note = "" if not source or source == "user message" else f"[{_safe(source)}]"
+
         if key in {"lines", "moves"} and isinstance(value, list):
             for idx, item in enumerate(value, start=1):
                 if isinstance(item, dict):
@@ -101,66 +134,110 @@ def _friendly_rows(arguments: dict[str, Any]) -> list[tuple[str, str]]:
                     qty = item.get("quantity", item.get("product_qty"))
                     price = item.get("unit_price", item.get("price_unit"))
                     if item.get("product_id") is not None:
-                        parts.append(f"product #{item['product_id']}")
+                        parts.append(f"product #{_safe(item['product_id'])}")
                     elif item.get("name"):
-                        parts.append(str(item["name"]))
+                        parts.append(_safe(item["name"]))
                     if qty is not None:
-                        parts.append(f"qty {qty}")
+                        parts.append(f"qty {_safe(qty)}")
                     if price is not None:
-                        parts.append(f"@ {price}")
+                        parts.append(f"@ {_safe(price)}")
                     try:
                         if qty is not None and price is not None:
                             computed_total += float(qty) * float(price)
                             has_total = True
                     except (TypeError, ValueError):
                         pass
-                    rows.append((f"Line {idx}", ", ".join(parts) or json.dumps(item)))
+                    line_sources = {
+                        prov.get(f"{key}[{idx - 1}].{k}", "")
+                        for k in item
+                        if prov.get(f"{key}[{idx - 1}].{k}", "") not in {"", "user message"}
+                    }
+                    line_note = f"[{', '.join(sorted(_safe(s) for s in line_sources))}]" if line_sources else ""
+                    rows.append((f"Line {idx}", ", ".join(parts) or _safe(json.dumps(item)), line_note))
                 else:
-                    rows.append((f"Line {idx}", str(item)))
-        elif isinstance(value, bool):
-            rows.append((label, "Yes" if value else "No"))
+                    rows.append((f"Line {idx}", _safe(item), ""))
+            continue
+
+        if isinstance(value, bool):
+            formatted = "Yes" if value else "No"
         elif isinstance(value, (dict, list)):
-            rows.append((label, json.dumps(value, ensure_ascii=False)))
+            formatted = _safe(json.dumps(value, ensure_ascii=False))
         else:
-            rows.append((label, str(value)))
+            formatted = _safe(value)
+            if key in names:
+                formatted = f"{formatted} ({_safe(names[key])})"
+
+        if key in prev and prev[key] != value:
+            old_val = _safe(prev[key][1] if isinstance(prev[key], list) and len(prev[key]) >= 2 else prev[key])
+            formatted = f"{old_val} -> {formatted}"
+
+        rows.append((label, formatted, note))
 
     if has_total:
-        rows.append(("Estimated total", f"{computed_total:,.2f}"))
+        rows.append(("Estimated total", f"{computed_total:,.2f}", ""))
     return rows
 
 
 def print_approval_card(execution_id: str, approval: dict[str, Any]) -> None:
     width = 66
+    inner = width - 2
     border = "─" * width
-    tool_name = str(approval.get("tool_name", ""))
+    tool_name = _safe(approval.get("tool_name", ""))
     pretty_title = tool_name.replace("_", " ").capitalize()
     arguments = approval.get("arguments", {}) or {}
-    rows = _friendly_rows(arguments)
-    label_width = min(20, max((len(k) for k, _ in rows), default=12))
+    preconditions = approval.get("preconditions", {}) or {}
+    warnings = [w for w in (preconditions.get("warnings") or []) if w]
+    rows = _friendly_rows(
+        arguments,
+        resolved_names=preconditions.get("resolved_names"),
+        previous_values=preconditions.get("previous_values"),
+        provenance=preconditions.get("provenance"),
+    )
+    label_width = min(20, max((len(k) for k, _, _ in rows), default=12))
+
+    def emit_wrapped(text: str, *, style: str = "") -> None:
+        for chunk in _wrap_card_line(text, inner):
+            padded = f" {chunk}".ljust(width)
+            if style == "bold":
+                print(THEME.yellow("│") + THEME.bold(padded) + THEME.yellow("│"))
+            elif style == "red":
+                print(THEME.yellow("│") + THEME.red(padded) + THEME.yellow("│"))
+            elif style == "dim":
+                print(THEME.yellow("│") + THEME.dim(padded) + THEME.yellow("│"))
+            else:
+                print(THEME.yellow("│") + padded + THEME.yellow("│"))
 
     print()
     print(THEME.yellow(f"┌{border}┐"))
-    print(
-        THEME.yellow("│")
-        + THEME.bold(f" ⚠  APPROVAL REQUIRED — {pretty_title}"[:width].ljust(width))
-        + THEME.yellow("│")
-    )
+    emit_wrapped(f"APPROVAL REQUIRED — {pretty_title}", style="bold")
     print(THEME.yellow(f"├{border}┤"))
-    print(THEME.yellow("│") + f" Tool       : {tool_name}"[:width].ljust(width) + THEME.yellow("│"))
-    print(THEME.yellow("│") + f" Execution  : {execution_id}"[:width].ljust(width) + THEME.yellow("│"))
-    print(
-        THEME.yellow("│") + f" Approval   : {approval.get('approval_id', '')}"[:width].ljust(width) + THEME.yellow("│")
-    )
+    emit_wrapped(f"Tool      : {tool_name}")
+    emit_wrapped(f"Execution : {_safe(execution_id)}")
+    emit_wrapped(f"Approval  : {_safe(approval.get('approval_id', ''))}")
+
+    if warnings:
+        print(THEME.yellow(f"├{border}┤"))
+        emit_wrapped("WARNING: suspicious text detected in retrieved data:", style="red")
+        for warn in warnings:
+            emit_wrapped(f"- {warn}", style="red")
+
     if rows:
         print(THEME.yellow(f"├{border}┤"))
-        header = f" {'Field'.ljust(label_width)} | Proposed value"
-        print(THEME.yellow("│") + THEME.bold(header[:width].ljust(width)) + THEME.yellow("│"))
-        for label, value in rows[:20]:
-            line = f" {label.ljust(label_width)} | {value}"
-            print(THEME.yellow("│") + line[:width].ljust(width) + THEME.yellow("│"))
+        emit_wrapped(f"{'Field'.ljust(label_width)} | Proposed value", style="bold")
+        for label, value, note in rows:
+            # Never truncate: wrap long values cleanly across continuation lines.
+            prefix = f"{label.ljust(label_width)} | "
+            avail = max(16, inner - len(prefix))
+            chunks = _wrap_card_line(value, avail)
+            emit_wrapped(f"{prefix}{chunks[0]}")
+            for cont in chunks[1:]:
+                emit_wrapped(f"{' ' * len(prefix)}{cont}")
+            if note:
+                highlight = "red" if "not found" in note.lower() else "dim"
+                emit_wrapped(f"{' ' * len(prefix)}{note}", style=highlight)
+
     print(THEME.yellow(f"├{border}┤"))
-    note = " Draft / safe write only — will not confirm, post, or send."
-    print(THEME.yellow("│") + THEME.dim(note[:width].ljust(width)) + THEME.yellow("│"))
+    emit_wrapped("Draft / safe write only — will not confirm, post, or send.", style="dim")
     print(THEME.yellow(f"└{border}┘"))
 
 
@@ -171,12 +248,12 @@ def _format_cell(value: Any, max_len: int = 28) -> str:
         text = "—"
     else:
         text = str(value)
-    text = text.replace("\n", " ").strip()
+    text = _safe(text).replace("\n", " ").strip()
     return text if len(text) <= max_len else text[: max_len - 1] + "…"
 
 
 def render_observation_table(observations: list[dict[str, Any]], max_rows: int = 12) -> str:
-    """Render clean aligned tables for Odoo list results when present."""
+    """Render clean aligned tables for Odoo list results with control characters stripped."""
     blocks: list[str] = []
     for obs in observations:
         result = obs.get("result")
@@ -211,8 +288,8 @@ def render_observation_table(observations: list[dict[str, Any]], max_rows: int =
         cols = [c for c in preferred if c in rows[0]][:6]
         if not cols:
             cols = list(rows[0].keys())[:5]
-        widths = {c: max(len(c), max(len(_format_cell(r.get(c))) for r in rows)) for c in cols}
-        header = " | ".join(c.ljust(widths[c]) for c in cols)
+        widths = {c: max(len(_safe(c)), max(len(_format_cell(r.get(c))) for r in rows)) for c in cols}
+        header = " | ".join(_safe(c).ljust(widths[c]) for c in cols)
         sep = "-+-".join("-" * widths[c] for c in cols)
         lines = [header, sep]
         for row in rows:

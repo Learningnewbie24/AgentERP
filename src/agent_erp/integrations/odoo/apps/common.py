@@ -6,7 +6,12 @@ import math
 import re
 from typing import Any
 
-from agent_erp.integrations.odoo.client import OdooAPIError, OdooClient, OdooRecordNotFoundError
+from agent_erp.integrations.odoo.client import (
+    OdooAPIError,
+    OdooClient,
+    OdooRecordNotFoundError,
+    OdooVerificationError,
+)
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$")
@@ -139,7 +144,7 @@ def _verify_saved_values(model: str, record: dict[str, Any], requested: dict[str
         if actual != expected:
             mismatches.append(f"{field_name}: expected {expected!r}, got {actual!r}")
     if mismatches:
-        raise OdooAPIError(f"Odoo {model} verification mismatch: " + "; ".join(mismatches))
+        raise OdooVerificationError(f"Odoo {model} verification mismatch: " + "; ".join(mismatches))
 
 
 def create_and_verify(
@@ -155,7 +160,7 @@ def create_and_verify(
         raise OdooAPIError(f"Odoo did not return the expected {model} record ID.")
     record = read_one(client, model, created[0], verify_fields)
     if expected_state is not None and record.get("state") != expected_state:
-        raise OdooAPIError(
+        raise OdooVerificationError(
             f"Odoo created {model} {created[0]} in unexpected state {record.get('state')!r}; "
             f"expected {expected_state!r}."
         )

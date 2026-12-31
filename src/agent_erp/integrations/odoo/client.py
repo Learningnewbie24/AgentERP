@@ -122,6 +122,10 @@ class OdooUnknownOutcomeError(OdooAPIError):
     """The outcome of an ERP call could not be determined."""
 
 
+class OdooVerificationError(OdooUnknownOutcomeError):
+    """Read-after-write verification failed to confirm the expected ERP state or values."""
+
+
 class OdooClient:
     def __init__(
         self,

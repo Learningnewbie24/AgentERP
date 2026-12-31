@@ -22,7 +22,12 @@ DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 WRITE_VERBS = ("create", "add", "new", "make", "update", "edit", "change", "schedule", "log", "prepare", "draft")
 _OUT_OF_SCOPE_PATTERNS = (
-    re.compile(r"\b(?:delete|remove|erase)\b", re.IGNORECASE),
+    re.compile(r"\b(?:delete|erase)\b", re.IGNORECASE),
+    re.compile(
+        r"\bremove\s+(?:the\s+|this\s+|all\s+)?(?:record|invoice|bill|order|po|so|contact|partner|"
+        r"employee|product|project|task|applicant|expense|payment|event|user|database|table)s?\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\bunlink\b", re.IGNORECASE),
     re.compile(r"\bdrop\s+(?:table|database|records?)\b", re.IGNORECASE),
     re.compile(r"\bpost\s+(?:the\s+)?(?:invoice|bill|entry|journal)\b", re.IGNORECASE),

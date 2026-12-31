@@ -28,3 +28,5 @@ class AgentState(TypedDict, total=False):
     verification_result: dict[str, Any]
     response: str
     error: str
+    error_type: str
+    outcome: str  # "SUCCEEDED" | "FAILED" | "UNKNOWN" | "VOIDED" | "CANCELLED"

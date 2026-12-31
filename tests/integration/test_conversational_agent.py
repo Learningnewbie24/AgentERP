@@ -126,7 +126,8 @@ class ConversationalAgentTests(unittest.TestCase):
         )
         self.assertEqual(out["status"], "COMPLETED")
         self.assertIn("Steel Bolt", out["response"])
-        self.assertIn("inventory", llm.prompts[0].lower())
+        rendered_prompt = " ".join(m.content for m in llm.prompts[0])
+        self.assertIn("inventory", rendered_prompt.lower())
         odoo.call.assert_called_once()
 
     def test_write_pauses_for_approval_and_executes_after_yes(self):
@@ -196,8 +197,16 @@ class ConversationalAgentTests(unittest.TestCase):
         from agent_erp.tools.registry import TOOL_REGISTRY
 
         schema = TOOL_REGISTRY["search_products"].input_schema
-        self.assertEqual(_coerce_args_from_schema(schema, {"query": "", "limit": 100}), {"query": "", "limit": 50})
-        self.assertEqual(_coerce_args_from_schema(schema, {"query": "", "limit": 0}), {"query": "", "limit": 1})
+        cleaned, notes = _coerce_args_from_schema(schema, {"query": "", "limit": 100})
+        self.assertEqual(cleaned, {"query": "", "limit": 50})
+        self.assertEqual(len(notes), 1)
+        self.assertIn("100", notes[0])
+        self.assertIn("50", notes[0])
+        cleaned_low, notes_low = _coerce_args_from_schema(schema, {"query": "", "limit": 0})
+        self.assertEqual(cleaned_low, {"query": "", "limit": 1})
+        self.assertEqual(len(notes_low), 1)
+        self.assertIn("0", notes_low[0])
+        self.assertIn("1", notes_low[0])
 
     def test_conversational_agent_read_via_mcp_server(self):
         from agent_erp.mcp.client import AgentERPMCPClient
