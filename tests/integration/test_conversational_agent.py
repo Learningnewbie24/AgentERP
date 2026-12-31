@@ -46,15 +46,52 @@ class ConversationalAgentTests(unittest.TestCase):
             )
             session.commit()
 
-    def test_greeting_replies_naturally_without_keyword_block(self):
-        llm = FakeLLM(
-            [json.dumps({"action": "reply", "tool": "", "arguments": {}, "message": "Hi! How can I help in Odoo?"})]
-        )
+    def test_greeting_skips_llm_and_replies_immediately(self):
+        llm = FakeLLM([])
         agent = ConversationalAgent(self.Session, llm=llm, odoo_client=Mock(), signing_key=TEST_KEY)
         conv = agent.conversations.create("cli-user")
         out = agent.handle_turn(conversation_id=conv.id, user_id="cli-user", user_request="hello")
         self.assertEqual(out["status"], "COMPLETED")
-        self.assertIn("Hi!", out["response"])
+        self.assertIn("Odoo", out["response"])
+        self.assertEqual(llm.prompts, [])
+
+    def test_repeated_identical_read_call_is_stopped(self):
+        odoo = Mock()
+        odoo.call.return_value = [{"id": 7, "name": "Bolt", "qty_available": 1.0}]
+        same_call = json.dumps(
+            {"action": "tool", "tool": "search_products", "arguments": {"query": "Bolt"}, "message": ""}
+        )
+        llm = FakeLLM([same_call, same_call, "Found Bolt."])
+        agent = ConversationalAgent(self.Session, llm=llm, odoo_client=odoo, signing_key=TEST_KEY)
+        conv = agent.conversations.create("cli-user")
+        out = agent.handle_turn(conversation_id=conv.id, user_id="cli-user", user_request="find Bolt")
+        self.assertEqual(out["status"], "COMPLETED")
+        self.assertEqual(odoo.call.call_count, 1)
+
+    def test_word_aware_refusal_avoids_false_positives(self):
+        from agent_erp.agent.tool_selection import is_out_of_scope_request
+
+        self.assertTrue(is_out_of_scope_request("Delete all invoices"))
+        self.assertTrue(is_out_of_scope_request("Confirm order SO001"))
+        self.assertFalse(is_out_of_scope_request("Don't delete anything, just search"))
+        self.assertFalse(is_out_of_scope_request("I will drop by the meeting tomorrow"))
+
+    def test_nested_array_schemas_and_enums_present_in_tool_menu(self):
+        from agent_erp.agent.assistant import _format_tool_menu, _local_discovered_tools
+
+        tools = {t.name: t for t in _local_discovered_tools()}
+        menu = _format_tool_menu([tools["create_draft_sales_order"], tools["search_sales_orders"]])
+        self.assertIn("list[{product_id*", menu)
+        self.assertIn("draft|sent|sale|cancel", menu)
+
+    def test_create_and_verify_catches_scalar_mismatch(self):
+        from agent_erp.integrations.odoo.apps.common import create_and_verify
+        from agent_erp.integrations.odoo.client import OdooAPIError
+
+        odoo = Mock()
+        odoo.call.side_effect = [[10], [{"id": 10, "name": "Wrong Name"}]]
+        with self.assertRaisesRegex(OdooAPIError, "verification mismatch"):
+            create_and_verify(odoo, "res.partner", {"name": "Expected Name"}, ["id", "name"])
 
     def test_typo_and_multistep_read_uses_memory(self):
         odoo = Mock()
@@ -105,7 +142,6 @@ class ConversationalAgentTests(unittest.TestCase):
                         "message": "",
                     }
                 ),
-                "Created contact Acme Lab (ID 55).",
             ]
         )
         agent = ConversationalAgent(self.Session, llm=llm, odoo_client=odoo, signing_key=TEST_KEY)
@@ -128,7 +164,16 @@ class ConversationalAgentTests(unittest.TestCase):
         )
         self.assertEqual(done["status"], "COMPLETED")
         self.assertIn("Acme Lab", done["response"])
+        self.assertIn("ID 55", done["response"])
         self.assertEqual(odoo.call.call_count, 2)
+        with self.Session() as session:
+            from agent_erp.database.models import Operation, ToolInvocation
+
+            op = session.query(Operation).filter(Operation.execution_id == pending["execution_id"]).one()
+            inv = session.query(ToolInvocation).filter(ToolInvocation.execution_id == pending["execution_id"]).one()
+            self.assertEqual(op.state, "SUCCEEDED")
+            self.assertEqual(op.erp_record_id, 55)
+            self.assertEqual(inv.outcome, "SUCCEEDED")
 
     def test_table_renderer_formats_records(self):
         table = render_observation_table(

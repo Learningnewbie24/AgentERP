@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 from langchain_ollama import ChatOllama
@@ -14,7 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from agent_erp.approvals.engine import ApprovalEngine
 from agent_erp.database.models import Operation, ToolInvocation
 from agent_erp.execution.manager import ExecutionManager
-from agent_erp.integrations.odoo.client import OdooClient
+from agent_erp.integrations.odoo.client import OdooClient, OdooTimeoutError, OdooUnknownOutcomeError
 from agent_erp.mcp.adapter import filter_relevant_tools
 from agent_erp.mcp.client import AgentERPMCPClient
 from agent_erp.mcp.manager import DiscoveredTool, MCPConnection, MCPConnectionManager
@@ -52,7 +54,7 @@ def _local_discovered_tools() -> list[DiscoveredTool]:
 
 
 def _format_tool_menu(tools: list[DiscoveredTool]) -> str:
-    """Format only the relevant discovered tools with bare names and exact schemas."""
+    """Format only the relevant discovered tools with bare names, enums, and nested item schemas."""
     lines: list[str] = []
     for tool in tools:
         schema = tool.llm_input_schema
@@ -60,13 +62,53 @@ def _format_tool_menu(tools: list[DiscoveredTool]) -> str:
         req = set(schema.get("required", []))
         arg_parts = []
         for pname, spec in props.items():
-            ptype = spec.get("type", "any")
             star = "*" if pname in req else ""
+            enum_vals = spec.get("enum")
+            if isinstance(enum_vals, list) and enum_vals:
+                ptype = "|".join(str(v) for v in enum_vals)
+            elif spec.get("type") == "array" and isinstance(spec.get("items"), dict):
+                item_props = spec["items"].get("properties", {})
+                item_req = set(spec["items"].get("required", []))
+                if item_props:
+                    inner = ", ".join(f"{k}{'*' if k in item_req else ''}" for k in item_props)
+                    ptype = f"list[{{{inner}}}]"
+                else:
+                    ptype = f"list[{spec['items'].get('type', 'any')}]"
+            else:
+                ptype = spec.get("type", "any")
             arg_parts.append(f"{pname}{star}:{ptype}")
         mode = "READ" if tool.is_read_only else "WRITE"
         desc = tool.description.strip().replace("\n", " ")[:120]
         lines.append(f"  {tool.name} ({mode}) args=({', '.join(arg_parts)}) — {desc}")
     return "\n".join(lines)
+
+
+_GREETING_RE = re.compile(
+    r"^\s*(hi|hello|hey|good\s+(morning|afternoon|evening)|thanks|thank\s+you|bye|who\s+are\s+you)\b[!?. ]*$",
+    re.IGNORECASE,
+)
+
+
+def _format_write_confirmation(tool_name: str, erp_result: dict[str, Any]) -> str:
+    """Deterministic confirmation message for verified writes (no extra LLM call or hallucination)."""
+    status = str(erp_result.get("status", "completed"))
+    record: dict[str, Any] | None = None
+    for key, value in erp_result.items():
+        if key not in {"tool", "status", "operation_key"} and isinstance(value, dict):
+            record = value
+            break
+    if record is None:
+        return f"Done — `{tool_name}` ({status})."
+    details = []
+    if record.get("id") is not None:
+        details.append(f"ID {record['id']}")
+    label = record.get("name") or record.get("partner_name")
+    if label:
+        details.append(f"{label}")
+    if record.get("state"):
+        details.append(f"state: {record['state']}")
+    summary = ", ".join(details) if details else "verified in Odoo"
+    return f"Done — `{tool_name}` {status} ({summary})."
 
 
 def _normalize_tool_name(raw_name: str) -> str:
@@ -227,8 +269,10 @@ class ConversationalAgent:
         compact_obs = _compact_observations_for_llm(observations)
         obs_text = frame_untrusted_data("tool_observations", compact_obs) if compact_obs else "(no tools called yet)"
         tool_menu = _format_tool_menu(relevant_tools)
+        now_local = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z (%z)")
         prompt = (
             f"{SYSTEM_PROMPT}\n\n"
+            f"Current local date & time: {now_local}\n"
             "You are a helpful, natural, multi-step Odoo 20 assistant.\n"
             "Understand typos, abbreviations, and synonyms freely (e.g., 'inven'/'items' -> inventory/products, "
             "'po'/'reorder' -> purchasing, 'bills' -> invoicing, 'staff' -> hr, 'quotes' -> sales).\n"
@@ -314,6 +358,23 @@ class ConversationalAgent:
             self.conversations.add_message(conversation_id, "assistant", reply)
             return {"status": "COMPLETED", "response": reply, "observations": []}
 
+        if _GREETING_RE.match(user_request or ""):
+            lower = user_request.strip().lower()
+            if lower.startswith(("thanks", "thank")):
+                reply = "You're welcome! Let me know what else you'd like to check or prepare in Odoo."
+            elif "who are you" in lower:
+                reply = (
+                    "I'm AgentERP, your local Odoo 20 assistant. I can read records across your Odoo apps "
+                    "and prepare safe draft writes for your approval."
+                )
+            else:
+                reply = (
+                    "Hello! How can I help with Odoo today? Ask me about inventory, purchasing, sales, "
+                    "invoicing, manufacturing, projects, expenses, recruitment, HR, calendar, or contacts."
+                )
+            self.conversations.add_message(conversation_id, "assistant", reply)
+            return {"status": "COMPLETED", "response": reply, "observations": []}
+
         discovered = self.available_tools()
         tool_map = {t.name: t for t in discovered}
         relevant_tools = filter_relevant_tools(
@@ -324,6 +385,7 @@ class ConversationalAgent:
         )
 
         observations: list[dict[str, Any]] = []
+        seen_calls: set[tuple[str, str]] = set()
         for _step in range(MAX_READ_STEPS):
             emit("thinking", f"Thinking ({len(relevant_tools)}/{len(discovered)} relevant tools)...")
             decision = self._decide_next_step(
@@ -390,7 +452,12 @@ class ConversationalAgent:
                     observations=observations,
                 )
 
-            # Read tool -> execute immediately & loop so agent can chain follow-up reads or summarize
+            # Read tool -> block repeated identical calls, then execute & loop
+            call_sig = (tool_name, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
+            if call_sig in seen_calls:
+                emit("warn", f"Skipped repeated call {tool_name}({call_sig[1]}).")
+                break
+            seen_calls.add(call_sig)
             started = time.perf_counter()
             emit("tool_start", f"Calling {tool_name}({json.dumps(arguments, ensure_ascii=False)})")
             try:
@@ -573,37 +640,93 @@ class ConversationalAgent:
                     tool_version=tool.version,
                 )
                 engine.consume(approval_id)
+                op_row = session.query(Operation).filter(Operation.execution_id == execution_id).first()
+                if op_row is not None:
+                    op_row.state = "IN_FLIGHT"
+                inv_row = session.get(ToolInvocation, approval.tool_invocation_id)
+                if inv_row is not None:
+                    inv_row.outcome = "IN_FLIGHT"
+                session.commit()
             manager.transition(execution_id, "QUEUED", {"approval_decision": decision})
             manager.transition(execution_id, "RUNNING")
 
         graph = self._compile_write_graph(execution_id, execution.requesting_user_id, tool)
-        result = graph.invoke(
-            Command(resume={"status": decision, "approval_token": token}),
-            config={"configurable": {"thread_id": execution_id}},
-        )
+        try:
+            result = graph.invoke(
+                Command(resume={"status": decision, "approval_token": token}),
+                config={"configurable": {"thread_id": execution_id}},
+            )
+        except (TimeoutError, OdooTimeoutError, OdooUnknownOutcomeError) as error:
+            with self.session_factory() as session:
+                op_row = session.query(Operation).filter(Operation.execution_id == execution_id).first()
+                if op_row is not None:
+                    op_row.state = "UNKNOWN"
+                inv_row = session.query(ToolInvocation).filter(ToolInvocation.execution_id == execution_id).first()
+                if inv_row is not None:
+                    inv_row.outcome = "UNKNOWN"
+                manager = ExecutionManager(session)
+                manager.set_result(execution_id, {"error": str(error), "status": "UNKNOWN"})
+                manager.transition(execution_id, "FAILED", {"reason": "unknown Odoo write outcome"})
+            unknown_msg = f"Outcome of `{tool.name}` is UNKNOWN ({error}). Do not retry blindly — check Odoo first."
+            self.conversations.add_message(conversation_id, "assistant", unknown_msg, execution_id=execution_id)
+            return {"status": "UNKNOWN", "response": unknown_msg, "observations": []}
 
-        final_state = "FAILED" if result.get("error") else "COMPLETED"
+        err_text = str(result.get("error") or "")
+        is_unknown = bool(err_text) and any(
+            marker in err_text.lower() for marker in ("timeout", "timed out", "unknown", "verification mismatch")
+        )
+        final_state = "FAILED" if err_text else "COMPLETED"
         if decision != "APPROVED":
             friendly = f"Cancelled — `{tool.name}` was rejected and no changes were made in Odoo."
-        elif result.get("error"):
-            friendly = f"Write `{tool.name}` did not complete: {result['error']}"
+        elif err_text:
+            if is_unknown:
+                friendly = (
+                    f"Outcome of `{tool.name}` is UNKNOWN ({err_text}). "
+                    "Please check Odoo before retrying to avoid duplicates."
+                )
+            else:
+                friendly = f"Write `{tool.name}` did not complete: {err_text}"
         else:
-            friendly = self._summarize_observations(
-                user_request=user_request,
-                observations=[{"tool": tool.name, "result": result.get("erp_result", {})}],
-            )
+            friendly = _format_write_confirmation(tool.name, result.get("erp_result", {}))
 
         with self.session_factory() as session:
+            op_row = session.query(Operation).filter(Operation.execution_id == execution_id).first()
+            inv_row = session.query(ToolInvocation).filter(ToolInvocation.execution_id == execution_id).first()
+            erp_res = result.get("erp_result") or {}
+            if decision != "APPROVED":
+                if op_row is not None:
+                    op_row.state = "CANCELLED"
+                if inv_row is not None:
+                    inv_row.outcome = "CANCELLED"
+            elif err_text:
+                outcome_label = "UNKNOWN" if is_unknown else "FAILED"
+                if op_row is not None:
+                    op_row.state = outcome_label
+                    op_row.outcome_payload = {"error": err_text}
+                if inv_row is not None:
+                    inv_row.outcome = outcome_label
+                    inv_row.result_payload = {"error": err_text}
+            else:
+                if op_row is not None:
+                    op_row.state = "SUCCEEDED"
+                    op_row.outcome_payload = erp_res
+                    for _k, v in erp_res.items():
+                        if isinstance(v, dict) and isinstance(v.get("id"), int):
+                            op_row.erp_record_id = v["id"]
+                            break
+                if inv_row is not None:
+                    inv_row.outcome = "SUCCEEDED"
+                    inv_row.result_payload = erp_res
             manager = ExecutionManager(session)
             manager.set_result(execution_id, {"response": friendly, "error": result.get("error")})
             manager.transition(execution_id, final_state, {"approval_decision": decision})
         self.conversations.add_message(conversation_id, "assistant", friendly, execution_id=execution_id)
         return {
-            "status": final_state,
+            "status": "UNKNOWN" if is_unknown else final_state,
             "response": friendly,
             "observations": (
                 [{"tool": tool.name, "result": result["erp_result"]}]
-                if decision == "APPROVED" and result.get("erp_result") and not result.get("error")
+                if decision == "APPROVED" and result.get("erp_result") and not err_text
                 else []
             ),
         }

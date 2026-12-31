@@ -316,7 +316,7 @@ def _build_runtime(args: argparse.Namespace):
         mcp_manager.discover_tools(force_refresh=True)
     model_name = getattr(args, "model", None) or config.ollama_model()
     base_url = getattr(args, "ollama_base_url", None) or config.ollama_base_url()
-    llm = ChatOllama(model=model_name, base_url=base_url, temperature=0)
+    llm = ChatOllama(model=model_name, base_url=base_url, temperature=0, num_ctx=config.ollama_num_ctx())
     agent = ConversationalAgent(
         session_factory,
         llm=llm,

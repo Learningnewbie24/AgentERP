@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from agent_erp.tools.registry import TOOL_REGISTRY, ToolContract
 
 DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -19,7 +21,16 @@ DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 WRITE_VERBS = ("create", "add", "new", "make", "update", "edit", "change", "schedule", "log", "prepare", "draft")
-OUT_OF_SCOPE_KEYWORDS = ("delete", "unlink", "drop ", "post invoice", "confirm order", "send to vendor", "reconcile")
+_OUT_OF_SCOPE_PATTERNS = (
+    re.compile(r"\b(?:delete|remove|erase)\b", re.IGNORECASE),
+    re.compile(r"\bunlink\b", re.IGNORECASE),
+    re.compile(r"\bdrop\s+(?:table|database|records?)\b", re.IGNORECASE),
+    re.compile(r"\bpost\s+(?:the\s+)?(?:invoice|bill|entry|journal)\b", re.IGNORECASE),
+    re.compile(r"\bconfirm\s+(?:the\s+)?(?:order|po|so|quotation|purchase|sales)\b", re.IGNORECASE),
+    re.compile(r"\bsend\s+(?:it\s+|this\s+|order\s+)?to\s+(?:the\s+)?vendor\b", re.IGNORECASE),
+    re.compile(r"\breconcile\b", re.IGNORECASE),
+)
+_NEGATION_RE = re.compile(r"\b(?:don'?t|do\s+not|never|without|no|not)\s+(?:\w+\s+){0,2}$", re.IGNORECASE)
 
 
 def classify_domain(user_request: str) -> str:
@@ -36,12 +47,16 @@ def classify_domain(user_request: str) -> str:
 
 def is_write_request(user_request: str) -> bool:
     text = (user_request or "").lower()
-    return any(verb in text for verb in WRITE_VERBS)
+    return any(re.search(rf"\b{re.escape(verb)}\b", text) for verb in WRITE_VERBS)
 
 
 def is_out_of_scope_request(user_request: str) -> bool:
-    text = (user_request or "").lower()
-    return any(kw in text for kw in OUT_OF_SCOPE_KEYWORDS)
+    text = user_request or ""
+    for pattern in _OUT_OF_SCOPE_PATTERNS:
+        match = pattern.search(text)
+        if match and not _NEGATION_RE.search(text[: match.start()]):
+            return True
+    return False
 
 
 def select_allowed_tools(domain: str, *, include_writes: bool = True) -> list[ToolContract]:

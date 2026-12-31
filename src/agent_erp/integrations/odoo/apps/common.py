@@ -117,6 +117,31 @@ def read_one(client: OdooClient, model: str, record_id: int, fields: list[str]) 
     return rows[0]
 
 
+def _verify_saved_values(model: str, record: dict[str, Any], requested: dict[str, Any]) -> None:
+    """Verify scalar fields requested in create/write actually persisted in Odoo."""
+    mismatches: list[str] = []
+    for field_name, expected in requested.items():
+        if field_name not in record:
+            continue
+        if isinstance(expected, (list, dict)):
+            # Skip one2many/many2many command lists such as (0, 0, {...}) or (6, 0, [...])
+            continue
+        actual = record.get(field_name)
+        if isinstance(actual, list) and actual and isinstance(expected, int):
+            # Many2one fields come back as [id, display_name]
+            if actual[0] != expected:
+                mismatches.append(f"{field_name}: expected {expected!r}, got {actual[0]!r}")
+            continue
+        if isinstance(expected, float) and isinstance(actual, (int, float)):
+            if abs(float(actual) - expected) > 1e-6:
+                mismatches.append(f"{field_name}: expected {expected!r}, got {actual!r}")
+            continue
+        if actual != expected:
+            mismatches.append(f"{field_name}: expected {expected!r}, got {actual!r}")
+    if mismatches:
+        raise OdooAPIError(f"Odoo {model} verification mismatch: " + "; ".join(mismatches))
+
+
 def create_and_verify(
     client: OdooClient,
     model: str,
@@ -134,6 +159,7 @@ def create_and_verify(
             f"Odoo created {model} {created[0]} in unexpected state {record.get('state')!r}; "
             f"expected {expected_state!r}."
         )
+    _verify_saved_values(model, record, values)
     return record
 
 
@@ -150,7 +176,9 @@ def update_and_verify(
     ok = client.call(model, "write", {"ids": [rid], "vals": values})
     if ok is False:
         raise OdooAPIError(f"Odoo rejected update to {model} {rid}.")
-    return read_one(client, model, rid, verify_fields)
+    record = read_one(client, model, rid, verify_fields)
+    _verify_saved_values(model, record, values)
+    return record
 
 
 def ensure_draft_state(

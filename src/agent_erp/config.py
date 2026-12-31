@@ -59,6 +59,10 @@ def ollama_model() -> str:
     return require_env("OLLAMA_MODEL")
 
 
+def ollama_num_ctx() -> int:
+    return _get_int("OLLAMA_NUM_CTX", 8192)
+
+
 def api_key() -> str:
     return _get("AGENTERP_API_KEY")
 

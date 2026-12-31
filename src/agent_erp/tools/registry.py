@@ -165,7 +165,21 @@ _CONTRACTS: tuple[ToolContract, ...] = (
             "vendor_id": _POS_INT,
             "company_id": _POS_INT,
             "currency_id": _POS_INT,
-            "lines": {"type": "array", "minItems": 1, "maxItems": 50},
+            "lines": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "product_id": _POS_INT,
+                        "uom_id": _POS_INT,
+                        "quantity": _POS_NUM,
+                        "unit_price": _POS_NUM,
+                    },
+                    "required": ["product_id", "uom_id", "quantity", "unit_price"],
+                },
+            },
             "date_planned": _STR,
             "warehouse_id": _POS_INT,
         },
@@ -253,7 +267,23 @@ _CONTRACTS: tuple[ToolContract, ...] = (
         "Create one draft sales quotation (no confirmation or sending; requires approval).",
         {
             "partner_id": _POS_INT,
-            "lines": {"type": "array", "minItems": 1, "maxItems": 50},
+            "lines": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "product_id": _POS_INT,
+                        "quantity": _POS_NUM,
+                        "price_unit": _NUM,
+                        "product_uom_id": _POS_INT,
+                        "discount": _NUM,
+                        "name": _STR,
+                    },
+                    "required": ["product_id", "quantity"],
+                },
+            },
             "company_id": _POS_INT,
             "validity_date": _STR,
             "client_order_ref": _STR,
@@ -331,7 +361,22 @@ _CONTRACTS: tuple[ToolContract, ...] = (
         "Create one draft customer invoice (never posts; requires approval).",
         {
             "partner_id": _POS_INT,
-            "lines": {"type": "array", "minItems": 1, "maxItems": 50},
+            "lines": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "product_id": _POS_INT,
+                        "name": _STR,
+                        "quantity": _POS_NUM,
+                        "price_unit": _NUM,
+                        "account_id": _POS_INT,
+                    },
+                    "required": ["quantity", "price_unit"],
+                },
+            },
             "invoice_date": _STR,
             "invoice_date_due": _STR,
             "journal_id": _POS_INT,
@@ -347,7 +392,22 @@ _CONTRACTS: tuple[ToolContract, ...] = (
         "Create one draft vendor bill (never posts; requires approval).",
         {
             "partner_id": _POS_INT,
-            "lines": {"type": "array", "minItems": 1, "maxItems": 50},
+            "lines": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "product_id": _POS_INT,
+                        "name": _STR,
+                        "quantity": _POS_NUM,
+                        "price_unit": _NUM,
+                        "account_id": _POS_INT,
+                    },
+                    "required": ["quantity", "price_unit"],
+                },
+            },
             "invoice_date": _STR,
             "invoice_date_due": _STR,
             "journal_id": _POS_INT,
@@ -460,7 +520,20 @@ _CONTRACTS: tuple[ToolContract, ...] = (
             "picking_type_id": _POS_INT,
             "location_id": _POS_INT,
             "location_dest_id": _POS_INT,
-            "moves": {"type": "array", "minItems": 1, "maxItems": 50},
+            "moves": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "product_id": _POS_INT,
+                        "quantity": _POS_NUM,
+                        "uom_id": _POS_INT,
+                    },
+                    "required": ["product_id", "quantity", "uom_id"],
+                },
+            },
             "partner_id": _POS_INT,
             "origin": _STR,
             "scheduled_date": _STR,
