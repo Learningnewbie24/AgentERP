@@ -119,7 +119,8 @@ def recheck_write_preconditions(
                     return {"ok": False, "reason": f"Could not recheck stock for product #{product_id}: {error}"}
 
             vendor_id = arguments.get("vendor_id")
-            expected_price = _to_decimal(line.get("unit_price"))
+            saved_prices = preconditions.get("vendor_list_prices") or {}
+            expected_price = _to_decimal(saved_prices.get(str(product_id)))
             if isinstance(vendor_id, int) and expected_price is not None and can_read("get_vendor_options"):
                 try:
                     vendor_res = read_tool("get_vendor_options", {"product_id": product_id})
@@ -136,7 +137,7 @@ def recheck_write_preconditions(
                             return {
                                 "ok": False,
                                 "reason": (
-                                    f"Vendor #{vendor_id} price for product #{product_id} changed "
+                                    f"Vendor #{vendor_id} list price for product #{product_id} changed "
                                     f"from {expected_price} to {live_price}; approval voided."
                                 ),
                             }

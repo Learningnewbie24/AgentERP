@@ -524,6 +524,53 @@ class ConversationalAgent:
         except Exception:
             return {}
 
+    def _fetch_vendor_list_prices(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        observations: list[dict[str, Any]],
+        tool_map: dict[str, DiscoveredTool],
+    ) -> dict[str, str]:
+        """Snapshot vendor list prices at approval time so rechecks compare list-to-list, not offered price."""
+        if tool_name != "create_draft_purchase_order":
+            return {}
+        vendor_id = arguments.get("vendor_id")
+        if not isinstance(vendor_id, int) or isinstance(vendor_id, bool):
+            return {}
+
+        # Index any vendor options already observed this turn by product_id
+        obs_vendors: dict[int, list[dict[str, Any]]] = {}
+        for obs in observations:
+            if obs.get("tool") != "get_vendor_options":
+                continue
+            obs_args = obs.get("arguments") or {}
+            obs_pid = obs_args.get("product_id")
+            res = obs.get("result") or {}
+            if isinstance(obs_pid, int) and isinstance(res.get("vendors"), list):
+                obs_vendors[obs_pid] = res["vendors"]
+
+        prices: dict[str, str] = {}
+        for line in arguments.get("lines") or []:
+            if not isinstance(line, dict):
+                continue
+            pid = line.get("product_id")
+            if not isinstance(pid, int) or isinstance(pid, bool) or str(pid) in prices:
+                continue
+            vendors = obs_vendors.get(pid)
+            if vendors is None and "get_vendor_options" in tool_map and tool_map["get_vendor_options"].is_read_only:
+                try:
+                    fetched = self._call_read("get_vendor_options", {"product_id": pid})
+                    vendors = fetched.get("vendors") if isinstance(fetched, dict) else None
+                except Exception:
+                    vendors = None
+            for row in vendors or []:
+                partner = row.get("partner_id")
+                row_vid = partner[0] if isinstance(partner, list) and partner else partner
+                if row_vid == vendor_id and row.get("price") is not None:
+                    prices[str(pid)] = str(row["price"])
+                    break
+        return prices
+
     def handle_turn(
         self,
         *,
@@ -664,12 +711,15 @@ class ConversationalAgent:
                     tool_map=all_tools_map,
                 )
                 previous_values = self._fetch_previous_values(tool_name, arguments, all_tools_map)
-                preconditions = {
+                vendor_list_prices = self._fetch_vendor_list_prices(tool_name, arguments, observations, all_tools_map)
+                preconditions: dict[str, Any] = {
                     "provenance": provenance,
                     "warnings": warnings,
                     "resolved_names": resolved_names,
                     "previous_values": previous_values,
                 }
+                if vendor_list_prices:
+                    preconditions["vendor_list_prices"] = vendor_list_prices
 
                 return self._start_write_execution(
                     conversation_id=conversation_id,

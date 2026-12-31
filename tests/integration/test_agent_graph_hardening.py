@@ -277,7 +277,7 @@ class AgentGraphHardeningTests(unittest.TestCase):
             {
                 "selected_tool": "create_draft_purchase_order",
                 "tool_arguments": {"vendor_id": 3, "lines": [{"product_id": 7, "quantity": 5, "unit_price": 10.0}]},
-                "preconditions": {"expected_min_qty": 10.0},
+                "preconditions": {"expected_min_qty": 10.0, "vendor_list_prices": {"7": "10.0"}},
             },
         )
         self.assertFalse(res_price["ok"])
@@ -294,7 +294,7 @@ class AgentGraphHardeningTests(unittest.TestCase):
             {
                 "selected_tool": "create_draft_purchase_order",
                 "tool_arguments": {"vendor_id": 3, "lines": [{"product_id": 7, "quantity": 5, "unit_price": 10.0}]},
-                "preconditions": {"expected_min_qty": 10.0},
+                "preconditions": {"expected_min_qty": 10.0, "vendor_list_prices": {"7": "10.0"}},
             },
         )
         self.assertTrue(res_ok["ok"])

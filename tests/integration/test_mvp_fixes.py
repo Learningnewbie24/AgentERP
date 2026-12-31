@@ -535,3 +535,88 @@ class MCPUnknownOutcomeTests(unittest.TestCase):
             with self.assertRaises(OdooUnknownOutcomeError):
                 client.call("res.partner", "create", {"vals_list": [{"name": "Drop Corp"}]})
             self.assertEqual(mock_open.call_count, 1)
+
+
+class VendorPricePreconditionTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
+        with self.Session() as session:
+            session.add_all(
+                [
+                    User(id="cli-user", username="cli-user", role="requester", active=True),
+                    User(id="cli-approver", username="cli-approver", role="approver", active=True),
+                ]
+            )
+            session.commit()
+
+    def test_negotiated_unit_price_does_not_void_when_vendor_list_price_unchanged(self):
+        from agent_erp.agent.preconditions import recheck_write_preconditions
+
+        # Vendor list price was 10.0 at approval time; user deliberately offered 8.0.
+        # Live vendor list price is still 10.0 -> approval must stay VALID!
+        ok = recheck_write_preconditions(
+            lambda _t, _a: {"vendors": [{"partner_id": [3, "Acme"], "price": 10.0}]},
+            {
+                "selected_tool": "create_draft_purchase_order",
+                "tool_arguments": {"vendor_id": 3, "lines": [{"product_id": 7, "quantity": 5, "unit_price": 8.0}]},
+                "preconditions": {"vendor_list_prices": {"7": "10.0"}},
+            },
+        )
+        self.assertTrue(ok["ok"])
+
+        # Vendor list price changed from 10.0 to 12.0 -> VOID!
+        voided = recheck_write_preconditions(
+            lambda _t, _a: {"vendors": [{"partner_id": [3, "Acme"], "price": 12.0}]},
+            {
+                "selected_tool": "create_draft_purchase_order",
+                "tool_arguments": {"vendor_id": 3, "lines": [{"product_id": 7, "quantity": 5, "unit_price": 8.0}]},
+                "preconditions": {"vendor_list_prices": {"7": "10.0"}},
+            },
+        )
+        self.assertFalse(voided["ok"])
+        self.assertIn("10.0", voided["reason"])
+        self.assertIn("12.0", voided["reason"])
+
+    def test_assistant_saves_vendor_list_price_at_approval_time(self):
+        def _odoo_call(model: str, _method: str, _payload: dict):
+            if model == "product.supplierinfo":
+                return [{"id": 1, "partner_id": [3, "Acme"], "price": 10.0, "min_qty": 1, "delay": 2}]
+            if model == "res.partner":
+                return [{"id": 3, "name": "Acme"}]
+            if model == "product.product":
+                return [{"id": 7, "name": "Bolt"}]
+            return []
+
+        odoo = Mock()
+        odoo.call.side_effect = _odoo_call
+        llm = FakeLLM(
+            [
+                json.dumps(
+                    {
+                        "action": "tool",
+                        "tool": "create_draft_purchase_order",
+                        "arguments": {
+                            "vendor_id": 3,
+                            "company_id": 1,
+                            "currency_id": 1,
+                            "lines": [{"product_id": 7, "uom_id": 1, "quantity": 5, "unit_price": 8.0}],
+                        },
+                    }
+                )
+            ]
+        )
+        agent = ConversationalAgent(self.Session, llm=llm, odoo_client=odoo, signing_key=TEST_KEY)
+        conv = agent.conversations.create("cli-user")
+        out = agent.handle_turn(
+            conversation_id=conv.id,
+            user_id="cli-user",
+            user_request="create draft PO vendor 3 company 1 currency 1 product 7 uom 1 qty 5 price 8",
+        )
+        self.assertEqual(out["status"], "AWAITING_APPROVAL")
+        self.assertEqual(out["approval"]["preconditions"]["vendor_list_prices"], {"7": "10.0"})
