@@ -84,6 +84,10 @@ def search_applicants(
     return {"tool": "search_applicants", "applicants": rows}
 
 
+def get_job_position(client: OdooClient, *, job_id: int) -> dict[str, Any]:
+    return {"tool": "get_job_position", "position": read_one(client, "hr.job", job_id, JOB_FIELDS)}
+
+
 def get_applicant(client: OdooClient, *, applicant_id: int) -> dict[str, Any]:
     return {"tool": "get_applicant", "applicant": read_one(client, "hr.applicant", applicant_id, APPLICANT_FIELDS)}
 

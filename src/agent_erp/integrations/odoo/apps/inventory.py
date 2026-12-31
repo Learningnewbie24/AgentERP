@@ -91,6 +91,13 @@ def get_product(client: OdooClient, *, product_id: int) -> dict[str, Any]:
     return {"tool": "get_product", "product": read_one(client, "product.product", product_id, PRODUCT_VARIANT_FIELDS)}
 
 
+def get_product_template(client: OdooClient, *, product_template_id: int) -> dict[str, Any]:
+    return {
+        "tool": "get_product_template",
+        "product": read_one(client, "product.template", product_template_id, PRODUCT_FIELDS),
+    }
+
+
 def search_stock_quants(
     client: OdooClient,
     *,

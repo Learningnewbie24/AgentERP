@@ -20,7 +20,7 @@ class DynamicMCPTests(unittest.TestCase):
         server = build_mcp_server(odoo, TEST_KEY)
         manager = MCPConnectionManager([MCPConnection(name="odoo", target=server)])
         tools = manager.discover_tools(force_refresh=True)
-        self.assertEqual(len(tools), 65)
+        self.assertEqual(len(tools), 67)
 
         by_name = {t.name: t for t in tools}
         # Read tool exposes real parameters (`query`, `active_only`, `limit`), NOT opaque `arguments`
@@ -107,7 +107,7 @@ class DynamicMCPTests(unittest.TestCase):
         # Connection status reports connected + 64 tools
         conns = manager.list_connections()
         self.assertEqual(conns[0]["status"], "connected")
-        self.assertEqual(conns[0]["tool_count"], 65)
+        self.assertEqual(conns[0]["tool_count"], 67)
 
     def test_friendly_approval_card_rows_compute_total(self):
         from agent_erp.cli.ui import _friendly_rows

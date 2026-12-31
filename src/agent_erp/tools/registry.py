@@ -476,6 +476,14 @@ _CONTRACTS: tuple[ToolContract, ...] = (
         {"limit": _LIMIT},
         ("stock.read",),
     ),
+    _read(
+        "get_product_template",
+        "inventory",
+        "Read one product template by ID.",
+        {"product_template_id": _POS_INT},
+        ("product.read",),
+        ("product_template_id",),
+    ),
     _write(
         "create_product",
         "inventory",
@@ -729,6 +737,14 @@ _CONTRACTS: tuple[ToolContract, ...] = (
         "Search open recruitment job positions.",
         {"query": _STR, "department_id": _POS_INT, "limit": _LIMIT},
         ("hr_recruitment.read",),
+    ),
+    _read(
+        "get_job_position",
+        "recruitment",
+        "Read one recruitment job position by ID.",
+        {"job_id": _POS_INT},
+        ("hr_recruitment.read",),
+        ("job_id",),
     ),
     _read(
         "search_applicants",

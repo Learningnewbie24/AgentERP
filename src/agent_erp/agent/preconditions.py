@@ -12,10 +12,12 @@ ReadFn = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 UPDATE_GETTERS: dict[str, tuple[str, str]] = {
     "update_contact": ("get_contact", "contact_id"),
+    "update_product": ("get_product_template", "product_template_id"),
     "update_draft_sales_order": ("get_sales_order", "order_id"),
     "update_draft_manufacturing_order": ("get_manufacturing_order", "order_id"),
     "update_project_task": ("get_project_task", "task_id"),
     "update_draft_expense": ("get_expense", "expense_id"),
+    "update_job_position": ("get_job_position", "job_id"),
     "update_applicant": ("get_applicant", "applicant_id"),
     "update_employee": ("get_employee", "employee_id"),
     "update_calendar_event": ("get_calendar_event", "event_id"),

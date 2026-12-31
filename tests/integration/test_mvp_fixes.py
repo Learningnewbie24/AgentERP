@@ -718,3 +718,71 @@ class StockPreconditionTests(unittest.TestCase):
         )
         self.assertEqual(out["status"], "AWAITING_APPROVAL")
         self.assertEqual(float(out["approval"]["preconditions"]["expected_min_qty"]), 10.0)
+
+
+class UpdateGettersCoverageTests(unittest.TestCase):
+    def test_every_update_tool_has_getter_returning_all_editable_fields(self):
+        from agent_erp.agent.preconditions import UPDATE_GETTERS
+        from agent_erp.integrations.odoo.apps import (
+            calendar,
+            contacts,
+            expenses,
+            hr,
+            inventory,
+            manufacturing,
+            projects,
+            recruitment,
+            sales,
+        )
+        from agent_erp.tools.registry import TOOL_REGISTRY
+
+        getter_fields = {
+            "get_contact": set(contacts.CONTACT_FIELDS),
+            "get_sales_order": set(sales.SALE_ORDER_FIELDS),
+            "get_manufacturing_order": set(manufacturing.MO_FIELDS),
+            "get_project_task": set(projects.TASK_FIELDS),
+            "get_expense": set(expenses.EXPENSE_FIELDS),
+            "get_applicant": set(recruitment.APPLICANT_FIELDS),
+            "get_employee": set(hr.EMPLOYEE_FIELDS),
+            "get_calendar_event": set(calendar.EVENT_FIELDS),
+            "get_product_template": set(inventory.PRODUCT_FIELDS),
+            "get_job_position": set(recruitment.JOB_FIELDS),
+        }
+
+        update_tools = [name for name in TOOL_REGISTRY if name.startswith("update_")]
+        self.assertIn("update_product", update_tools)
+        self.assertIn("update_job_position", update_tools)
+        for tool_name in update_tools:
+            with self.subTest(tool=tool_name):
+                self.assertIn(tool_name, UPDATE_GETTERS)
+                getter_name, id_param = UPDATE_GETTERS[tool_name]
+                self.assertIn(getter_name, TOOL_REGISTRY)
+                self.assertIn(getter_name, getter_fields)
+                editable = set(TOOL_REGISTRY[tool_name].input_schema["properties"]) - {id_param}
+                missing = editable - getter_fields[getter_name]
+                self.assertEqual(missing, set(), f"{getter_name} missing editable fields for {tool_name}: {missing}")
+
+    def test_product_and_job_position_precondition_voids_on_concurrent_change(self):
+        from agent_erp.agent.preconditions import recheck_write_preconditions
+
+        prod_res = recheck_write_preconditions(
+            lambda _t, _a: {"product": {"id": 4, "list_price": 25.0}},
+            {
+                "selected_tool": "update_product",
+                "tool_arguments": {"product_template_id": 4, "list_price": 30.0},
+                "preconditions": {"previous_values": {"list_price": 20.0}},
+            },
+        )
+        self.assertFalse(prod_res["ok"])
+        self.assertIn("list_price", prod_res["reason"])
+
+        job_res = recheck_write_preconditions(
+            lambda _t, _a: {"position": {"id": 9, "no_of_recruitment": 5}},
+            {
+                "selected_tool": "update_job_position",
+                "tool_arguments": {"job_id": 9, "no_of_recruitment": 3},
+                "preconditions": {"previous_values": {"no_of_recruitment": 2}},
+            },
+        )
+        self.assertFalse(job_res["ok"])
+        self.assertIn("no_of_recruitment", job_res["reason"])
