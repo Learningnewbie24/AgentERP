@@ -141,6 +141,11 @@ def _verify_saved_values(model: str, record: dict[str, Any], requested: dict[str
             if abs(float(actual) - expected) > 1e-6:
                 mismatches.append(f"{field_name}: expected {expected!r}, got {actual!r}")
             continue
+        if expected == "" or expected is False:
+            # Odoo clears Char/Text fields as False (or "" / None) on read-back.
+            if actual not in ("", False, None):
+                mismatches.append(f"{field_name}: expected empty, got {actual!r}")
+            continue
         if actual != expected:
             mismatches.append(f"{field_name}: expected {expected!r}, got {actual!r}")
     if mismatches:

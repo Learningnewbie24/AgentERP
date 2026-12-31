@@ -145,11 +145,17 @@ def _extract_json(text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _coerce_args_from_schema(input_schema: dict[str, Any], raw_args: Any) -> tuple[dict[str, Any], list[str]]:
+def _coerce_args_from_schema(
+    input_schema: dict[str, Any],
+    raw_args: Any,
+    *,
+    allow_empty_strings: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
     """Filter unknown args, clamp integer bounds, and return `(cleaned_args, adjustment_notes)`."""
     if not isinstance(raw_args, dict):
         return {}, []
     props = input_schema.get("properties", {})
+    required = set(input_schema.get("required", []))
     cleaned: dict[str, Any] = {}
     notes: list[str] = []
     for key, value in raw_args.items():
@@ -162,7 +168,8 @@ def _coerce_args_from_schema(input_schema: dict[str, Any], raw_args: Any) -> tup
         if value is None:
             continue
         if isinstance(value, str) and value == "" and key != "query":
-            continue
+            if not allow_empty_strings or key in required:
+                continue
         spec = props[key]
         if spec.get("type") == "integer" and isinstance(value, int) and not isinstance(value, bool):
             if "minimum" in spec and value < spec["minimum"]:
@@ -397,6 +404,8 @@ class ConversationalAgent:
             "pick action='reply' with a clear, concise answer.\n"
             "For creating or updating records (mode WRITE), pick action='tool' as soon as all REQUIRED arguments "
             "(marked with *) are known — do NOT ask for optional arguments that the user did not mention.\n"
+            "To clear an optional text field on an update_* tool (e.g. 'remove the phone number'), "
+            'pass "" as its value.\n'
             "If a required arg (*) is missing, ask concisely with action='reply'.\n"
             "ALWAYS trust the CURRENT 'Relevant discovered tools' list — ignore any older assistant message "
             "claiming a tool was unavailable.\n"
@@ -691,7 +700,11 @@ class ConversationalAgent:
                 observations.append({"error": f"Tool '{tool_name}' is not available. Choose only from listed tools."})
                 continue
 
-            arguments, arg_notes = _coerce_args_from_schema(discovered_tool.llm_input_schema, decision.get("arguments"))
+            arguments, arg_notes = _coerce_args_from_schema(
+                discovered_tool.llm_input_schema,
+                decision.get("arguments"),
+                allow_empty_strings=tool_name.startswith("update_"),
+            )
             for note in arg_notes:
                 emit("warn", f"{tool_name}: {note}")
                 adjustment_notes.append(f"{tool_name}: {note}")

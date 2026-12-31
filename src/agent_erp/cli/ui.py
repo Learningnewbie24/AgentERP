@@ -162,13 +162,16 @@ def _friendly_rows(
             formatted = "Yes" if value else "No"
         elif isinstance(value, (dict, list)):
             formatted = _safe(json.dumps(value, ensure_ascii=False))
+        elif value == "":
+            formatted = "(empty)"
         else:
             formatted = _safe(value)
             if key in names:
                 formatted = f"{formatted} ({_safe(names[key])})"
 
         if key in prev and prev[key] != value:
-            old_val = _safe(prev[key][1] if isinstance(prev[key], list) and len(prev[key]) >= 2 else prev[key])
+            raw_old = prev[key][1] if isinstance(prev[key], list) and len(prev[key]) >= 2 else prev[key]
+            old_val = "(empty)" if raw_old in (False, None, "") else _safe(raw_old)
             formatted = f"{old_val} -> {formatted}"
 
         rows.append((label, formatted, note))

@@ -786,3 +786,55 @@ class UpdateGettersCoverageTests(unittest.TestCase):
         )
         self.assertFalse(job_res["ok"])
         self.assertIn("no_of_recruitment", job_res["reason"])
+
+
+class FieldClearingTests(unittest.TestCase):
+    def test_coerce_keeps_empty_string_for_optional_update_field_only(self):
+        from agent_erp.agent.assistant import _coerce_args_from_schema
+        from agent_erp.tools.registry import TOOL_REGISTRY
+
+        update_schema = TOOL_REGISTRY["update_contact"].input_schema
+        cleaned, _notes = _coerce_args_from_schema(
+            update_schema,
+            {"contact_id": 5, "phone": ""},
+            allow_empty_strings=True,
+        )
+        self.assertEqual(cleaned, {"contact_id": 5, "phone": ""})
+
+        # Create still drops empty optional strings
+        create_schema = TOOL_REGISTRY["create_contact"].input_schema
+        cleaned_create, _ = _coerce_args_from_schema(
+            create_schema,
+            {"name": "Acme", "phone": ""},
+            allow_empty_strings=False,
+        )
+        self.assertEqual(cleaned_create, {"name": "Acme"})
+
+    def test_approval_card_shows_old_to_empty(self):
+        import io
+        from contextlib import redirect_stdout
+
+        from agent_erp.cli.ui import print_approval_card
+
+        approval = {
+            "tool_name": "update_contact",
+            "approval_id": "appr-clear",
+            "arguments": {"contact_id": 5, "phone": ""},
+            "preconditions": {
+                "resolved_names": {"contact_id": "Acme"},
+                "previous_values": {"phone": "555-0100"},
+                "provenance": {"contact_id": "user message", "phone": "user message"},
+            },
+        }
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            print_approval_card("exec-clear", approval)
+        self.assertIn("555-0100 -> (empty)", buf.getvalue())
+
+    def test_verify_saved_values_accepts_odoo_false_for_cleared_string(self):
+        from agent_erp.integrations.odoo.apps.common import update_and_verify
+
+        odoo = Mock()
+        odoo.call.side_effect = [True, [{"id": 5, "name": "Acme", "phone": False}]]
+        record = update_and_verify(odoo, "res.partner", 5, {"phone": ""}, ["id", "name", "phone"])
+        self.assertIs(record["phone"], False)
