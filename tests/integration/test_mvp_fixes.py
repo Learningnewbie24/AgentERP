@@ -313,3 +313,78 @@ class MCPAuthTests(unittest.TestCase):
         finally:
             uv_server.should_exit = True
             thread.join(timeout=5.0)
+
+
+class MCPSingleUseTokenTests(unittest.TestCase):
+    def _make_contact_token(self, exec_id: str = "exec-single-1"):
+        from agent_erp.security.approval_context import issue_approval_token
+
+        args = {"name": "Once Corp", "is_company": True}
+        token = issue_approval_token(
+            TEST_KEY,
+            execution_id=exec_id,
+            requesting_user_id="cli-user",
+            mapped_odoo_identity="odoo-user",
+            approval_id=f"appr-{exec_id}",
+            arguments=args,
+            tool_name="create_contact",
+            tool_version="1.0.0",
+        )
+        return args, token
+
+    def test_token_cannot_be_reused_concurrently_or_after_restart(self):
+        import asyncio
+        import tempfile
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+
+        from mcp import Client
+        from sqlalchemy import create_engine as sa_create_engine
+        from sqlalchemy.orm import sessionmaker as sa_sessionmaker
+
+        from agent_erp.mcp.server import SQLAlchemyUsedTokenStore, build_mcp_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_url = f"sqlite:///{Path(tmp) / 'tokens.db'}"
+            engine_a = sa_create_engine(db_url, connect_args={"check_same_thread": False})
+            store_a = SQLAlchemyUsedTokenStore(sa_sessionmaker(bind=engine_a, expire_on_commit=False))
+            store_a.ensure_schema()
+
+            odoo = Mock()
+            odoo.call.side_effect = [[101], [{"id": 101, "name": "Once Corp", "is_company": True}]]
+            server_a = build_mcp_server(odoo, TEST_KEY, token_store=store_a)
+            args, token = self._make_contact_token("exec-concurrent")
+
+            def invoke_once(_i: int):
+                async def _run():
+                    async with Client(server_a) as client:
+                        return await client.call_tool("create_contact", {"approval_token": token, **args})
+
+                return asyncio.run(_run())
+
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                results = list(pool.map(invoke_once, range(5)))
+
+            succeeded = [r for r in results if not r.is_error]
+            failed = [r for r in results if r.is_error]
+            self.assertEqual(len(succeeded), 1)
+            self.assertEqual(len(failed), 4)
+            self.assertEqual(odoo.call.call_count, 2)  # create + verify read once
+            engine_a.dispose()
+
+            # Simulate server restart with a brand new engine/store/server pointing at the same DB
+            engine_b = sa_create_engine(db_url, connect_args={"check_same_thread": False})
+            store_b = SQLAlchemyUsedTokenStore(sa_sessionmaker(bind=engine_b, expire_on_commit=False))
+            store_b.ensure_schema()
+            odoo_b = Mock()
+            server_b = build_mcp_server(odoo_b, TEST_KEY, token_store=store_b)
+
+            async def _replay():
+                async with Client(server_b) as client:
+                    return await client.call_tool("create_contact", {"approval_token": token, **args})
+
+            replay_res = asyncio.run(_replay())
+            self.assertTrue(replay_res.is_error)
+            self.assertIn("already been used", str(replay_res.content).lower())
+            odoo_b.call.assert_not_called()
+            engine_b.dispose()

@@ -239,3 +239,12 @@ class ConversationMessage(Base):
     execution_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     tool_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class MCPUsedToken(Base):
+    __tablename__ = "mcp_used_tokens"
+
+    operation_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tool_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    execution_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    consumed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)

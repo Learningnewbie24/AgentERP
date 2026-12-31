@@ -6,11 +6,16 @@ import hmac
 import ipaddress
 import json
 import logging
-from typing import Any
+import threading
+from typing import Any, Protocol
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
 
+from agent_erp.database.models import MCPUsedToken
 from agent_erp.integrations.odoo.client import OdooClient
 from agent_erp.integrations.odoo.purchase import create_draft_purchase_order, validate_draft_purchase_arguments
 from agent_erp.security.approval_context import TOOL_VERSION, validate_approval_token
@@ -19,6 +24,52 @@ from agent_erp.tools.registry import TOOL_REGISTRY, ToolContract
 from agent_erp.tools.schemas import PurchaseOrderLine, build_tool_signature
 
 LOGGER = logging.getLogger("agent-erp.mcp")
+
+
+class UsedTokenStore(Protocol):
+    def claim(self, op_key: str, *, tool_name: str, execution_id: str) -> None: ...
+
+
+class InMemoryUsedTokenStore:
+    """Thread-safe fallback single-use store for isolated in-process tests."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._used: set[str] = set()
+
+    def claim(self, op_key: str, *, tool_name: str, execution_id: str) -> None:
+        del tool_name, execution_id
+        with self._lock:
+            if op_key in self._used:
+                raise PermissionError("This approval token / operation key has already been used.")
+            self._used.add(op_key)
+
+
+class SQLAlchemyUsedTokenStore:
+    """Durable single-use operation-key ledger backed by PostgreSQL (or SQLite in tests)."""
+
+    def __init__(self, session_factory: sessionmaker[Session]) -> None:
+        self.session_factory = session_factory
+
+    def ensure_schema(self) -> None:
+        bind = self.session_factory.kw.get("bind")
+        if bind is not None:
+            MCPUsedToken.__table__.create(bind=bind, checkfirst=True)  # type: ignore[attr-defined]
+
+    def claim(self, op_key: str, *, tool_name: str, execution_id: str) -> None:
+        with self.session_factory() as session:
+            session.add(
+                MCPUsedToken(
+                    operation_key=op_key,
+                    tool_name=tool_name,
+                    execution_id=execution_id,
+                )
+            )
+            try:
+                session.commit()
+            except IntegrityError as error:
+                session.rollback()
+                raise PermissionError("This approval token / operation key has already been used.") from error
 
 
 def _annotations_for(contract: ToolContract) -> ToolAnnotations:
@@ -65,6 +116,7 @@ def _register_typed_write_tool(
     server: MCPServer,
     odoo_client: OdooClient,
     signing_key: str,
+    token_store: UsedTokenStore,
     contract: ToolContract,
 ) -> None:
     name = contract.name
@@ -73,6 +125,14 @@ def _register_typed_write_tool(
         approval_token = str(kwargs.pop("approval_token", ""))
         arguments = {k: v for k, v in kwargs.items() if v is not None}
         try:
+            context = validate_approval_token(
+                signing_key,
+                approval_token,
+                arguments,
+                tool_name=name,
+                tool_version=contract.version,
+            )
+            token_store.claim(context.operation_key, tool_name=name, execution_id=context.execution_id)
             result = execute_tool(
                 odoo_client,
                 name,
@@ -83,8 +143,8 @@ def _register_typed_write_tool(
             LOGGER.info("MCP write completed tool=%s status=%s", name, result.get("status"))
             return result
         except PermissionError as error:
-            LOGGER.warning("MCP write rejected tool=%s: approval validation failed", name)
-            raise PermissionError(str(error)) from error
+            LOGGER.warning("MCP write rejected tool=%s: %s", name, error)
+            raise ToolError(str(error)) from error
         except Exception as error:
             LOGGER.error("MCP write failed tool=%s error=%s", name, type(error).__name__)
             raise RuntimeError(str(error)) from error
@@ -106,7 +166,9 @@ def build_mcp_server(
     *,
     catalog: dict[str, Any] | None = None,
     include_all_tools: bool = True,
+    token_store: UsedTokenStore | None = None,
 ) -> MCPServer:
+    store: UsedTokenStore = token_store if token_store is not None else InMemoryUsedTokenStore()
     server = MCPServer(
         "AgentERP",
         version=TOOL_VERSION,
@@ -145,6 +207,11 @@ def build_mcp_server(
         try:
             normalized = validate_draft_purchase_arguments(arguments)
             context = validate_approval_token(signing_key, approval_token, normalized)
+            store.claim(
+                context.operation_key,
+                tool_name="create_draft_purchase_order",
+                execution_id=context.execution_id,
+            )
             result = create_draft_purchase_order(
                 odoo_client,
                 operation_key=context.operation_key,
@@ -157,8 +224,8 @@ def build_mcp_server(
             )
             return result
         except PermissionError as error:
-            LOGGER.warning("MCP write rejected: approval validation failed")
-            raise PermissionError(str(error)) from error
+            LOGGER.warning("MCP write rejected: %s", error)
+            raise ToolError(str(error)) from error
         except Exception as error:
             LOGGER.error("MCP write failed: %s", type(error).__name__)
             raise RuntimeError(str(error)) from error
@@ -170,7 +237,7 @@ def build_mcp_server(
             if contract.risk_level == "read":
                 _register_typed_read_tool(server, odoo_client, catalog, contract)
             elif name in WRITE_HANDLERS:
-                _register_typed_write_tool(server, odoo_client, signing_key, contract)
+                _register_typed_write_tool(server, odoo_client, signing_key, store, contract)
 
     return server
 
@@ -247,6 +314,7 @@ def run_mcp_server() -> None:
     import uvicorn
 
     from agent_erp import config
+    from agent_erp.database.database import get_session_factory
 
     signing_key = config.mcp_signing_key()
     if not signing_key:
@@ -254,13 +322,16 @@ def run_mcp_server() -> None:
     auth_secret = config.mcp_auth_secret()
     host = config.mcp_host()
     validate_mcp_server_settings(auth_secret=auth_secret, host=host)
+    config.database_url()
+    token_store = SQLAlchemyUsedTokenStore(get_session_factory())
+    token_store.ensure_schema()
 
     odoo_client = OdooClient(
         config.odoo_url(),
         config.odoo_api_key(),
         config.odoo_database(),
     )
-    server = build_mcp_server(odoo_client, signing_key)
+    server = build_mcp_server(odoo_client, signing_key, token_store=token_store)
     app = build_mcp_http_app(server, auth_secret=auth_secret, host=host)
     uvicorn.run(app, host=host, port=config.mcp_port())
 
