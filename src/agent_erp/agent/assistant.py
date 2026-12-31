@@ -214,18 +214,77 @@ _WRITE_INTENT_RE = re.compile(
 )
 _CONFIRM_RE = re.compile(r"^\s*(yes|yeah|yep|ok|okay|sure|proceed|go\s+ahead|do\s+it|confirm)\b", re.IGNORECASE)
 
-_ID_LOOKUP_TOOLS: dict[str, tuple[str, str]] = {
-    "contact_id": ("get_contact", "contact_id"),
-    "partner_id": ("get_contact", "contact_id"),
-    "vendor_id": ("get_contact", "contact_id"),
-    "product_id": ("get_product", "product_id"),
-    "employee_id": ("get_employee", "employee_id"),
-    "applicant_id": ("get_applicant", "applicant_id"),
-    "task_id": ("get_project_task", "task_id"),
-    "expense_id": ("get_expense", "expense_id"),
-    "event_id": ("get_calendar_event", "event_id"),
-    "order_id": ("get_sales_order", "order_id"),
+_OBS_RECORD_TYPES: dict[tuple[str, str], str] = {
+    ("search_contacts", "contacts"): "partner",
+    ("get_contact", "contact"): "partner",
+    ("search_products", "products"): "product",
+    ("get_product", "product"): "product",
+    ("search_employees", "employees"): "employee",
+    ("get_employee", "employee"): "employee",
+    ("search_applicants", "applicants"): "applicant",
+    ("get_applicant", "applicant"): "applicant",
+    ("search_projects", "projects"): "project",
+    ("search_project_tasks", "tasks"): "task",
+    ("get_project_task", "task"): "task",
+    ("search_expenses", "expenses"): "expense",
+    ("get_expense", "expense"): "expense",
+    ("search_calendar_events", "events"): "event",
+    ("get_calendar_event", "event"): "event",
+    ("search_sales_orders", "orders"): "sale_order",
+    ("get_sales_order", "order"): "sale_order",
+    ("search_manufacturing_orders", "orders"): "manufacturing_order",
+    ("get_manufacturing_order", "order"): "manufacturing_order",
+    ("search_purchase_orders", "orders"): "purchase_order",
+    ("get_purchase_order", "order"): "purchase_order",
+    ("search_open_positions", "positions"): "job",
+    ("list_departments", "departments"): "department",
+    ("search_users", "users"): "user",
+    ("search_customer_invoices", "invoices"): "invoice",
+    ("search_vendor_bills", "bills"): "invoice",
+    ("get_invoice", "invoice"): "invoice",
+    ("search_bills_of_material", "boms"): "bom",
+    ("search_inventory_transfers", "transfers"): "transfer",
 }
+
+_ARG_RECORD_TYPES: dict[str, str] = {
+    "contact_id": "partner",
+    "partner_id": "partner",
+    "vendor_id": "partner",
+    "product_id": "product",
+    "product_template_id": "product_template",
+    "employee_id": "employee",
+    "applicant_id": "applicant",
+    "task_id": "task",
+    "project_id": "project",
+    "expense_id": "expense",
+    "event_id": "event",
+    "job_id": "job",
+    "department_id": "department",
+}
+
+_ORDER_ID_RECORD_TYPES: dict[str, str] = {
+    "update_draft_sales_order": "sale_order",
+    "update_draft_manufacturing_order": "manufacturing_order",
+}
+
+_RECORD_TYPE_LOOKUP_TOOLS: dict[str, tuple[str, str]] = {
+    "partner": ("get_contact", "contact_id"),
+    "product": ("get_product", "product_id"),
+    "employee": ("get_employee", "employee_id"),
+    "applicant": ("get_applicant", "applicant_id"),
+    "task": ("get_project_task", "task_id"),
+    "expense": ("get_expense", "expense_id"),
+    "event": ("get_calendar_event", "event_id"),
+    "sale_order": ("get_sales_order", "order_id"),
+    "manufacturing_order": ("get_manufacturing_order", "order_id"),
+    "purchase_order": ("get_purchase_order", "order_id"),
+}
+
+
+def _record_type_for_arg(tool_name: str, arg_name: str) -> str | None:
+    if arg_name == "order_id":
+        return _ORDER_ID_RECORD_TYPES.get(tool_name)
+    return _ARG_RECORD_TYPES.get(arg_name)
 
 
 def _classify_turn_mode(user_request: str, history: list[dict[str, str]]) -> str:
@@ -411,34 +470,45 @@ class ConversationalAgent:
 
     def _resolve_record_names(
         self,
+        *,
+        tool_name: str,
         arguments: dict[str, Any],
         observations: list[dict[str, Any]],
         tool_map: dict[str, DiscoveredTool],
     ) -> dict[str, str]:
-        """Resolve display names for ID arguments strictly in code (observations first, then safe read)."""
-        obs_names: dict[int, str] = {}
+        """Resolve display names by `(record_type, id)` strictly in code; never by ID alone."""
+        obs_names: dict[tuple[str, int], str] = {}
         for obs in observations:
+            obs_tool = str(obs.get("tool") or "")
             result = obs.get("result")
             if not isinstance(result, dict):
                 continue
             for key, value in result.items():
-                if key in {"tool", "status"}:
+                record_type = _OBS_RECORD_TYPES.get((obs_tool, key))
+                if not record_type:
                     continue
                 items = value if isinstance(value, list) else [value]
                 for item in items:
-                    if isinstance(item, dict) and isinstance(item.get("id"), int):
+                    if (
+                        isinstance(item, dict)
+                        and isinstance(item.get("id"), int)
+                        and not isinstance(item.get("id"), bool)
+                    ):
                         name = _extract_display_name(item)
                         if name:
-                            obs_names[item["id"]] = name
+                            obs_names[(record_type, item["id"])] = name
 
         resolved: dict[str, str] = {}
         for key, value in arguments.items():
             if not key.endswith("_id") or not isinstance(value, int) or isinstance(value, bool):
                 continue
-            if value in obs_names:
-                resolved[key] = obs_names[value]
+            record_type = _record_type_for_arg(tool_name, key)
+            if not record_type:
                 continue
-            lookup = _ID_LOOKUP_TOOLS.get(key)
+            if (record_type, value) in obs_names:
+                resolved[key] = obs_names[(record_type, value)]
+                continue
+            lookup = _RECORD_TYPE_LOOKUP_TOOLS.get(record_type)
             if lookup and lookup[0] in tool_map and tool_map[lookup[0]].is_read_only:
                 getter_name, id_param = lookup
                 try:
@@ -624,7 +694,12 @@ class ConversationalAgent:
                     )
                 )
                 all_tools_map = {t.name: t for t in discovered}
-                resolved_names = self._resolve_record_names(arguments, observations, all_tools_map)
+                resolved_names = self._resolve_record_names(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    observations=observations,
+                    tool_map=all_tools_map,
+                )
                 previous_values = self._fetch_previous_values(tool_name, arguments, all_tools_map)
                 preconditions = {
                     "provenance": provenance,
