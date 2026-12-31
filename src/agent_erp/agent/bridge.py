@@ -44,7 +44,7 @@ class AgentExecutionBridge:
         self.mapped_odoo_identity = mapped_odoo_identity
         self.checkpointer = SQLAlchemyCheckpointSaver(session_factory)
 
-    def _compile_graph(self, execution_id: str, requesting_user_id: str):
+    def _compile_graph(self, execution_id: str, requesting_user_id: str, *, approval_token: str = ""):
         def read_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             if self.mcp_manager is not None:
                 return self.mcp_manager.call_tool(tool_name, arguments)
@@ -96,6 +96,7 @@ class AgentExecutionBridge:
             recheck_preconditions=self.precondition_checker or default_recheck,
             planner=self.planner,
             checkpointer=self.checkpointer,
+            approval_token=approval_token,
         )
 
     def start(
@@ -181,9 +182,9 @@ class AgentExecutionBridge:
         if on_event:
             on_event("approval_decision", {"approval_id": approval_id, "decision": decision})
 
-        graph = self._compile_graph(execution_id, requesting_user_id)
+        graph = self._compile_graph(execution_id, requesting_user_id, approval_token=token)
         result = graph.invoke(
-            Command(resume={"status": decision, "approval_token": token}),
+            Command(resume={"status": decision}),
             config={"configurable": {"thread_id": execution_id}},
         )
         outcome = str(result.get("outcome") or ("CANCELLED" if decision != "APPROVED" else "SUCCEEDED"))

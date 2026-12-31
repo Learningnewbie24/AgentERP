@@ -80,6 +80,7 @@ def build_agent_graph(
     requires_approval_override: bool | None = None,
     required_arguments_override: list[str] | None = None,
     tool_version_override: str | None = None,
+    approval_token: str = "",
 ):
     """Compile the modular LangGraph workflow with durable interrupt/resume."""
     plan_fn = planner or _default_planner
@@ -168,11 +169,9 @@ def build_agent_graph(
             }
         )
         status = str(decision.get("status", "REJECTED")) if isinstance(decision, dict) else "REJECTED"
-        token = str(decision.get("approval_token", "")) if isinstance(decision, dict) else ""
         update: dict[str, Any] = {
             "approval_status": status,
-            "proposal": {**(state.get("proposal") or {}), "_has_token": bool(token)},
-            "erp_result": {"_pending_token": token} if token else {},
+            "proposal": {**(state.get("proposal") or {}), "_has_token": bool(approval_token)},
         }
         if status != "APPROVED":
             update["outcome"] = "CANCELLED"
@@ -204,7 +203,7 @@ def build_agent_graph(
         existing = state.get("erp_result") or {}
         if existing.get("status") in {"created", "updated", "existing"}:
             return {"outcome": "SUCCEEDED"}
-        token = str(existing.get("_pending_token", ""))
+        token = approval_token
         tool_name = state["selected_tool"]
         args = state.get("tool_arguments", {})
         try:

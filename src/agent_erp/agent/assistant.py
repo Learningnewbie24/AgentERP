@@ -713,7 +713,14 @@ class ConversationalAgent:
         self.conversations.add_message(conversation_id, "assistant", summary)
         return {"status": "COMPLETED", "response": summary, "observations": observations}
 
-    def _compile_write_graph(self, execution_id: str, requesting_user_id: str, tool: DiscoveredTool):
+    def _compile_write_graph(
+        self,
+        execution_id: str,
+        requesting_user_id: str,
+        tool: DiscoveredTool,
+        *,
+        approval_token: str = "",
+    ):
         required_fields = list(tool.llm_input_schema.get("required", []))
 
         def create_approval(state: AgentState) -> dict[str, Any]:
@@ -755,6 +762,7 @@ class ConversationalAgent:
             requires_approval_override=True,
             required_arguments_override=required_fields,
             tool_version_override=tool.version,
+            approval_token=approval_token,
         )
 
     def _start_write_execution(
@@ -862,9 +870,9 @@ class ConversationalAgent:
         )
         tool = tool_map[tool_name]
 
-        graph = self._compile_write_graph(execution_id, requesting_user_id, tool)
+        graph = self._compile_write_graph(execution_id, requesting_user_id, tool, approval_token=token)
         result = graph.invoke(
-            Command(resume={"status": decision, "approval_token": token}),
+            Command(resume={"status": decision}),
             config={"configurable": {"thread_id": execution_id}},
         )
 

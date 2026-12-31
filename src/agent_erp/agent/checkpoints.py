@@ -21,6 +21,19 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from agent_erp.database.models import AgentCheckpoint, AgentCheckpointWrite
 
+_SCRUB_KEYS = frozenset({"approval_token", "_pending_token"})
+
+
+def _scrub_tokens(value: Any) -> Any:
+    """Defense in depth: never persist approval tokens in checkpoint blobs."""
+    if isinstance(value, dict):
+        return {k: "[REDACTED]" if k in _SCRUB_KEYS else _scrub_tokens(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_tokens(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_tokens(item) for item in value)
+    return value
+
 
 class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
     """Durable LangGraph checkpoint storage backed by AgentERP's SQLAlchemy database."""
@@ -158,8 +171,8 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
         checkpoint_ns = str(configurable.get("checkpoint_ns", ""))
         parent_checkpoint_id = configurable.get("checkpoint_id")
         checkpoint_id = str(checkpoint["id"])
-        cp_type, cp_blob = self.serde.dumps_typed(checkpoint)
-        md_type, md_blob = self.serde.dumps_typed(metadata)
+        cp_type, cp_blob = self.serde.dumps_typed(_scrub_tokens(checkpoint))
+        md_type, md_blob = self.serde.dumps_typed(_scrub_tokens(metadata))
 
         with self._lock, self.session_factory() as session:
             existing = session.execute(
@@ -212,7 +225,7 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
         with self._lock, self.session_factory() as session:
             for idx, (channel, value) in enumerate(writes):
                 write_idx = WRITES_IDX_MAP.get(channel, idx)
-                val_type, val_blob = self.serde.dumps_typed(value)
+                val_type, val_blob = self.serde.dumps_typed(_scrub_tokens(value))
                 existing = session.execute(
                     select(AgentCheckpointWrite).where(
                         AgentCheckpointWrite.thread_id == thread_id,

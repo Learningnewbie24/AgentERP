@@ -388,3 +388,68 @@ class MCPSingleUseTokenTests(unittest.TestCase):
             self.assertIn("already been used", str(replay_res.content).lower())
             odoo_b.call.assert_not_called()
             engine_b.dispose()
+
+
+class CheckpointTokenScrubTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
+        with self.Session() as session:
+            session.add_all(
+                [
+                    User(id="cli-user", username="cli-user", role="requester", active=True),
+                    User(id="cli-approver", username="cli-approver", role="approver", active=True),
+                ]
+            )
+            session.commit()
+
+    def test_approval_token_is_never_persisted_in_checkpoints_or_writes(self):
+        from agent_erp.database.models import AgentCheckpoint, AgentCheckpointWrite
+
+        odoo = Mock()
+        odoo.call.side_effect = [[55], [{"id": 55, "name": "NoLeak Corp", "is_company": True}]]
+        llm = FakeLLM(
+            [
+                json.dumps(
+                    {
+                        "action": "tool",
+                        "tool": "create_contact",
+                        "arguments": {"name": "NoLeak Corp", "is_company": True},
+                    }
+                )
+            ]
+        )
+        agent = ConversationalAgent(self.Session, llm=llm, odoo_client=odoo, signing_key=TEST_KEY)
+        conv = agent.conversations.create("cli-user")
+        pending = agent.handle_turn(
+            conversation_id=conv.id,
+            user_id="cli-user",
+            user_request="create company contact NoLeak Corp",
+        )
+        done = agent.resume_write(
+            conversation_id=conv.id,
+            execution_id=pending["execution_id"],
+            approval_id=pending["approval"]["approval_id"],
+            decision="APPROVED",
+            approver_user_id="cli-approver",
+            user_request="create company contact NoLeak Corp",
+        )
+        self.assertEqual(done["status"], "COMPLETED")
+        self.assertEqual(done["outcome"], "SUCCEEDED")
+
+        with self.Session() as session:
+            blobs = []
+            for row in session.query(AgentCheckpoint).all():
+                blobs.extend([row.checkpoint_blob, row.metadata_blob])
+            for row in session.query(AgentCheckpointWrite).all():
+                blobs.append(row.value_blob)
+        self.assertTrue(len(blobs) > 0)
+        for blob in blobs:
+            self.assertNotIn(b"eyJ", blob)
+            self.assertNotIn(b"_pending_token", blob)
+            self.assertNotIn(b"approval_token", blob)
