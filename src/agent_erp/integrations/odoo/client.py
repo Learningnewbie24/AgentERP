@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import http.client
 import json
 import math
 import re
@@ -192,10 +193,16 @@ class OdooClient:
                     last_error = OdooTimeoutError("Odoo request timed out.")
                     continue
                 raise OdooTimeoutError("Odoo request timed out.") from error
-            except (urllib.error.URLError, OSError) as error:
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
                 if attempt + 1 < attempts:
                     last_error = OdooTransportError("Could not reach Odoo.")
                     continue
+                if not safe_read:
+                    reason = getattr(error, "reason", error)
+                    if not isinstance(reason, ConnectionRefusedError):
+                        raise OdooUnknownOutcomeError(
+                            f"Connection dropped during Odoo write ({type(error).__name__}); outcome unknown."
+                        ) from error
                 raise OdooTransportError("Could not reach Odoo.") from error
             try:
                 return json.loads(body)

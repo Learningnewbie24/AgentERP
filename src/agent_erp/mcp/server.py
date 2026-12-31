@@ -16,7 +16,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from agent_erp.database.models import MCPUsedToken
-from agent_erp.integrations.odoo.client import OdooClient
+from agent_erp.integrations.odoo.client import (
+    OdooClient,
+    OdooTimeoutError,
+    OdooUnknownOutcomeError,
+    OdooVerificationError,
+)
 from agent_erp.integrations.odoo.purchase import create_draft_purchase_order, validate_draft_purchase_arguments
 from agent_erp.security.approval_context import TOOL_VERSION, validate_approval_token
 from agent_erp.tools.executor import WRITE_HANDLERS, execute_tool
@@ -24,6 +29,22 @@ from agent_erp.tools.registry import TOOL_REGISTRY, ToolContract
 from agent_erp.tools.schemas import PurchaseOrderLine, build_tool_signature
 
 LOGGER = logging.getLogger("agent-erp.mcp")
+
+_UNKNOWN_OUTCOME_ERRORS = (TimeoutError, OdooTimeoutError, OdooUnknownOutcomeError, OdooVerificationError)
+
+
+def _tool_error(error: Exception, *, outcome: str = "FAILED") -> ToolError:
+    """Encode structured error metadata inside ToolError so MCP clients preserve exact error types."""
+    return ToolError(
+        json.dumps(
+            {
+                "error_type": type(error).__name__,
+                "outcome": outcome,
+                "message": str(error),
+            },
+            ensure_ascii=False,
+        )
+    )
 
 
 class UsedTokenStore(Protocol):
@@ -99,7 +120,7 @@ def _register_typed_read_tool(
             return result
         except Exception as error:
             LOGGER.error("MCP read failed tool=%s error=%s", name, type(error).__name__)
-            raise RuntimeError(str(error)) from error
+            raise _tool_error(error, outcome="FAILED") from error
 
     read_wrapper.__name__ = name
     read_wrapper.__doc__ = contract.description
@@ -144,10 +165,13 @@ def _register_typed_write_tool(
             return result
         except PermissionError as error:
             LOGGER.warning("MCP write rejected tool=%s: %s", name, error)
-            raise ToolError(str(error)) from error
+            raise _tool_error(error, outcome="FAILED") from error
+        except _UNKNOWN_OUTCOME_ERRORS as error:
+            LOGGER.error("MCP write unknown outcome tool=%s error=%s", name, type(error).__name__)
+            raise _tool_error(error, outcome="UNKNOWN") from error
         except Exception as error:
             LOGGER.error("MCP write failed tool=%s error=%s", name, type(error).__name__)
-            raise RuntimeError(str(error)) from error
+            raise _tool_error(error, outcome="FAILED") from error
 
     write_wrapper.__name__ = name
     write_wrapper.__doc__ = contract.description
@@ -225,10 +249,13 @@ def build_mcp_server(
             return result
         except PermissionError as error:
             LOGGER.warning("MCP write rejected: %s", error)
-            raise ToolError(str(error)) from error
+            raise _tool_error(error, outcome="FAILED") from error
+        except _UNKNOWN_OUTCOME_ERRORS as error:
+            LOGGER.error("MCP write unknown outcome: %s", type(error).__name__)
+            raise _tool_error(error, outcome="UNKNOWN") from error
         except Exception as error:
             LOGGER.error("MCP write failed: %s", type(error).__name__)
-            raise RuntimeError(str(error)) from error
+            raise _tool_error(error, outcome="FAILED") from error
 
     if include_all_tools:
         for name, contract in TOOL_REGISTRY.items():

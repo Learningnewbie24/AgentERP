@@ -453,3 +453,85 @@ class CheckpointTokenScrubTests(unittest.TestCase):
             self.assertNotIn(b"eyJ", blob)
             self.assertNotIn(b"_pending_token", blob)
             self.assertNotIn(b"approval_token", blob)
+
+
+class MCPUnknownOutcomeTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
+        with self.Session() as session:
+            session.add_all(
+                [
+                    User(id="cli-user", username="cli-user", role="requester", active=True),
+                    User(id="cli-approver", username="cli-approver", role="approver", active=True),
+                ]
+            )
+            session.commit()
+
+    def test_mcp_preserves_structured_unknown_error_types_end_to_end(self):
+        from agent_erp.integrations.odoo.client import (
+            OdooTimeoutError,
+            OdooUnknownOutcomeError,
+            OdooVerificationError,
+        )
+        from agent_erp.mcp.manager import MCPConnection, MCPConnectionManager
+        from agent_erp.mcp.server import build_mcp_server
+
+        cases = [
+            (OdooTimeoutError("write timed out"), "UNKNOWN", "OdooTimeoutError"),
+            (OdooUnknownOutcomeError("dropped after send"), "UNKNOWN", "OdooUnknownOutcomeError"),
+            (OdooVerificationError("readback mismatch"), "UNKNOWN", "OdooVerificationError"),
+            (RuntimeError("unrelated error mentioning timeout word"), "FAILED", "RuntimeError"),
+        ]
+        for exc, expected_outcome, expected_type in cases:
+            with self.subTest(exc=type(exc).__name__):
+                odoo = Mock()
+                odoo.call.side_effect = exc
+                server = build_mcp_server(odoo, TEST_KEY)
+                manager = MCPConnectionManager([MCPConnection(name="odoo", target=server)])
+                llm = FakeLLM(
+                    [
+                        json.dumps(
+                            {
+                                "action": "tool",
+                                "tool": "create_contact",
+                                "arguments": {"name": "Maybe Corp"},
+                            }
+                        )
+                    ]
+                )
+                agent = ConversationalAgent(self.Session, llm=llm, mcp_manager=manager, signing_key=TEST_KEY)
+                conv = agent.conversations.create("cli-user")
+                pending = agent.handle_turn(
+                    conversation_id=conv.id,
+                    user_id="cli-user",
+                    user_request="create contact Maybe Corp",
+                )
+                done = agent.resume_write(
+                    conversation_id=conv.id,
+                    execution_id=pending["execution_id"],
+                    approval_id=pending["approval"]["approval_id"],
+                    decision="APPROVED",
+                    approver_user_id="cli-approver",
+                    user_request="create contact Maybe Corp",
+                )
+                self.assertEqual(done["outcome"], expected_outcome)
+                self.assertEqual(done["error_type"], expected_type)
+                self.assertEqual(odoo.call.call_count, 1)  # never auto-retried
+
+    def test_odoo_client_write_remote_disconnect_is_unknown_and_never_retried(self):
+        import http.client
+        from unittest.mock import patch
+
+        from agent_erp.integrations.odoo.client import OdooClient, OdooUnknownOutcomeError
+
+        client = OdooClient("http://127.0.0.1:8069", "key", "db")
+        with patch("urllib.request.urlopen", side_effect=http.client.RemoteDisconnected("closed")) as mock_open:
+            with self.assertRaises(OdooUnknownOutcomeError):
+                client.call("res.partner", "create", {"vals_list": [{"name": "Drop Corp"}]})
+            self.assertEqual(mock_open.call_count, 1)

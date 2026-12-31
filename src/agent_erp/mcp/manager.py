@@ -7,6 +7,14 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+import httpx2
+
+from agent_erp.integrations.odoo.client import (
+    OdooTimeoutError,
+    OdooUnknownOutcomeError,
+    OdooVerificationError,
+)
+
 from .client import AgentERPMCPClient
 
 
@@ -68,9 +76,41 @@ def _extract_schema(tool: Any) -> dict[str, Any]:
     return {"type": "object", "properties": {}}
 
 
+def _extract_error_text(content: Any) -> str:
+    if isinstance(content, list):
+        parts = [getattr(item, "text", None) or str(item) for item in content]
+        return "\n".join(parts)
+    return str(content or "MCP tool call failed.")
+
+
+def _raise_structured_error(res: Any) -> None:
+    raw_text = _extract_error_text(getattr(res, "content", None))
+    start = raw_text.find("{")
+    end = raw_text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            payload = json.loads(raw_text[start : end + 1])
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and ("error_type" in payload or "outcome" in payload):
+            error_type = str(payload.get("error_type") or "")
+            outcome = str(payload.get("outcome") or "")
+            message = str(payload.get("message") or raw_text)
+            if error_type in {"OdooTimeoutError", "TimeoutError"}:
+                raise OdooTimeoutError(message)
+            if error_type == "OdooVerificationError":
+                raise OdooVerificationError(message)
+            if outcome == "UNKNOWN" or error_type == "OdooUnknownOutcomeError":
+                raise OdooUnknownOutcomeError(message)
+            if error_type == "PermissionError":
+                raise PermissionError(message)
+            raise RuntimeError(message)
+    raise RuntimeError(raw_text)
+
+
 def _parse_call_result(res: Any) -> dict[str, Any]:
     if getattr(res, "is_error", False):
-        raise RuntimeError(str(getattr(res, "content", "MCP tool call failed.")))
+        _raise_structured_error(res)
     structured = getattr(res, "structured_content", None)
     if isinstance(structured, dict):
         return dict(structured)
@@ -192,7 +232,14 @@ class MCPConnectionManager:
             payload["approval_token"] = approval_token
 
         client = AgentERPMCPClient(conn.target, timeout_seconds=self._timeout_seconds, auth_secret=conn.auth_secret)
-        result = await client.call_tool(name, payload)
+        try:
+            result = await client.call_tool(name, payload)
+        except (TimeoutError, ConnectionError, httpx2.TimeoutException, httpx2.TransportError) as error:
+            if approval_token is not None:
+                raise OdooUnknownOutcomeError(
+                    f"MCP transport failed during write {name!r} ({type(error).__name__}); outcome unknown."
+                ) from error
+            raise
         return _parse_call_result(result)
 
     def call_tool(
