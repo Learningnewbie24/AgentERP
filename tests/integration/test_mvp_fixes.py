@@ -838,3 +838,79 @@ class FieldClearingTests(unittest.TestCase):
         odoo.call.side_effect = [True, [{"id": 5, "name": "Acme", "phone": False}]]
         record = update_and_verify(odoo, "res.partner", 5, {"phone": ""}, ["id", "name", "phone"])
         self.assertIs(record["phone"], False)
+
+
+class OrderLineProductNameTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
+        with self.Session() as session:
+            session.add_all(
+                [
+                    User(id="cli-user", username="cli-user", role="requester", active=True),
+                    User(id="cli-approver", username="cli-approver", role="approver", active=True),
+                ]
+            )
+            session.commit()
+
+    def test_purchase_and_sales_order_lines_show_product_names_on_card(self):
+        import io
+        from contextlib import redirect_stdout
+
+        from agent_erp.cli.ui import print_approval_card
+
+        odoo = Mock()
+        agent = ConversationalAgent(self.Session, llm=FakeLLM(), odoo_client=odoo, signing_key=TEST_KEY)
+        tool_map = agent._tool_map()
+        observations = [
+            {"tool": "search_contacts", "result": {"contacts": [{"id": 5, "name": "Acme Vendor"}]}},
+            {
+                "tool": "search_products",
+                "result": {
+                    "products": [
+                        {"id": 5, "name": "Steel Bolt M8"},
+                        {"id": 9, "name": "Hex Nut M8"},
+                    ]
+                },
+            },
+        ]
+        args = {
+            "vendor_id": 5,
+            "company_id": 1,
+            "currency_id": 1,
+            "lines": [
+                {"product_id": 5, "uom_id": 1, "quantity": 10, "unit_price": 2.5},
+                {"product_id": 9, "uom_id": 1, "quantity": 20, "unit_price": 1.0},
+            ],
+        }
+        resolved = agent._resolve_record_names(
+            tool_name="create_draft_purchase_order",
+            arguments=args,
+            observations=observations,
+            tool_map=tool_map,
+        )
+        self.assertEqual(resolved["vendor_id"], "Acme Vendor")
+        self.assertEqual(resolved["lines[0].product_id"], "Steel Bolt M8")
+        self.assertEqual(resolved["lines[1].product_id"], "Hex Nut M8")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            print_approval_card(
+                "exec-po",
+                {
+                    "tool_name": "create_draft_purchase_order",
+                    "approval_id": "appr-po",
+                    "arguments": args,
+                    "preconditions": {"resolved_names": resolved},
+                },
+            )
+        rendered = buf.getvalue()
+        self.assertIn("Acme Vendor", rendered)
+        self.assertIn("Steel Bolt M8", rendered)
+        self.assertIn("Hex Nut M8", rendered)
+        odoo.call.assert_not_called()

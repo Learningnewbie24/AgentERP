@@ -134,7 +134,11 @@ def _friendly_rows(
                     qty = item.get("quantity", item.get("product_qty"))
                     price = item.get("unit_price", item.get("price_unit"))
                     if item.get("product_id") is not None:
-                        parts.append(f"product #{_safe(item['product_id'])}")
+                        pid_label = f"product #{_safe(item['product_id'])}"
+                        line_prod_name = names.get(f"{key}[{idx - 1}].product_id")
+                        if line_prod_name:
+                            pid_label = f"{pid_label} ({_safe(line_prod_name)})"
+                        parts.append(pid_label)
                     elif item.get("name"):
                         parts.append(_safe(item["name"]))
                     if qty is not None:

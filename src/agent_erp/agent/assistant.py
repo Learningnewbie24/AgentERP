@@ -488,28 +488,44 @@ class ConversationalAgent:
                         if name:
                             obs_names[(record_type, item["id"])] = name
 
+        def _resolve_one(record_type: str, rec_id: int) -> str | None:
+            if (record_type, rec_id) in obs_names:
+                return obs_names[(record_type, rec_id)]
+            lookup = _RECORD_TYPE_LOOKUP_TOOLS.get(record_type)
+            if lookup and lookup[0] in tool_map and tool_map[lookup[0]].is_read_only:
+                getter_name, id_param = lookup
+                try:
+                    fetched = self._call_read(getter_name, {id_param: rec_id})
+                    rec = _extract_single_record(fetched)
+                    if rec:
+                        name = _extract_display_name(rec)
+                        if name:
+                            obs_names[(record_type, rec_id)] = name
+                            return name
+                except Exception:
+                    pass
+            return None
+
         resolved: dict[str, str] = {}
         for key, value in arguments.items():
+            if key in {"lines", "moves"} and isinstance(value, list):
+                for idx, item in enumerate(value):
+                    if not isinstance(item, dict):
+                        continue
+                    pid = item.get("product_id")
+                    if isinstance(pid, int) and not isinstance(pid, bool):
+                        prod_name = _resolve_one("product", pid)
+                        if prod_name:
+                            resolved[f"{key}[{idx}].product_id"] = prod_name
+                continue
             if not key.endswith("_id") or not isinstance(value, int) or isinstance(value, bool):
                 continue
             record_type = _record_type_for_arg(tool_name, key)
             if not record_type:
                 continue
-            if (record_type, value) in obs_names:
-                resolved[key] = obs_names[(record_type, value)]
-                continue
-            lookup = _RECORD_TYPE_LOOKUP_TOOLS.get(record_type)
-            if lookup and lookup[0] in tool_map and tool_map[lookup[0]].is_read_only:
-                getter_name, id_param = lookup
-                try:
-                    fetched = self._call_read(getter_name, {id_param: value})
-                    rec = _extract_single_record(fetched)
-                    if rec:
-                        name = _extract_display_name(rec)
-                        if name:
-                            resolved[key] = name
-                except Exception:
-                    pass
+            name = _resolve_one(record_type, value)
+            if name:
+                resolved[key] = name
         return resolved
 
     def _fetch_previous_values(
