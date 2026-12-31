@@ -229,3 +229,87 @@ class OdooAddonConstraintTests(unittest.TestCase):
         self.assertIn("models.Constraint(", source)
         self.assertIn("unique(x_agent_erp_operation_key)", source)
 
+
+class MCPAuthTests(unittest.TestCase):
+    def test_validate_mcp_server_settings_rejects_missing_secret_and_non_loopback_host(self):
+        from agent_erp.mcp.server import validate_mcp_server_settings
+
+        with self.assertRaisesRegex(RuntimeError, "AGENTERP_MCP_AUTH_SECRET"):
+            validate_mcp_server_settings(auth_secret="", host="127.0.0.1")
+        with self.assertRaisesRegex(RuntimeError, "loopback"):
+            validate_mcp_server_settings(auth_secret="s3cr3t", host="0.0.0.0")
+        with self.assertRaisesRegex(RuntimeError, "loopback"):
+            validate_mcp_server_settings(auth_secret="s3cr3t", host="192.168.1.10")
+        with self.assertRaisesRegex(RuntimeError, "loopback"):
+            validate_mcp_server_settings(auth_secret="s3cr3t", host="example.com")
+        # Valid loopback hosts pass
+        validate_mcp_server_settings(auth_secret="s3cr3t", host="127.0.0.1")
+        validate_mcp_server_settings(auth_secret="s3cr3t", host="localhost")
+        validate_mcp_server_settings(auth_secret="s3cr3t", host="::1")
+
+    def test_http_app_rejects_unauthenticated_and_wrong_secret_and_allows_valid_secret(self):
+        import socket
+        import threading
+        import time
+
+        import uvicorn
+
+        from agent_erp.mcp.client import AgentERPMCPClient
+        from agent_erp.mcp.server import build_mcp_http_app, build_mcp_server
+
+        odoo = Mock()
+        odoo.call.return_value = [{"id": 1, "name": "Acme"}]
+        server = build_mcp_server(odoo, TEST_KEY)
+        secret = "test-mcp-bearer-secret-value"
+        app = build_mcp_http_app(server, auth_secret=secret, host="127.0.0.1")
+
+        # Bind ephemeral loopback port
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+        uv_server = uvicorn.Server(config)
+        thread = threading.Thread(target=uv_server.run, daemon=True)
+        thread.start()
+        try:
+            deadline = time.time() + 5.0
+            while not uv_server.started and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(uv_server.started)
+            url = f"http://127.0.0.1:{port}/mcp"
+
+            import asyncio
+
+            # Missing/wrong secret -> exact HTTP 401 from middleware, and MCP client fails to connect
+            import httpx2
+            from mcp.shared.exceptions import MCPError
+
+            r_missing = httpx2.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            self.assertEqual(r_missing.status_code, 401)
+            r_wrong = httpx2.post(
+                url,
+                headers={"Authorization": "Bearer wrong-secret"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+            self.assertEqual(r_wrong.status_code, 401)
+
+            with self.assertRaises(ExceptionGroup) as missing_ctx:
+                asyncio.run(AgentERPMCPClient(url).list_tools())
+            self.assertTrue(missing_ctx.exception.subgroup(MCPError) is not None)
+
+            with self.assertRaises(ExceptionGroup) as wrong_ctx:
+                asyncio.run(AgentERPMCPClient(url, auth_secret="wrong-secret").list_tools())
+            self.assertTrue(wrong_ctx.exception.subgroup(MCPError) is not None)
+
+            # Valid secret -> list_tools AND read tool succeed
+            client = AgentERPMCPClient(url, auth_secret=secret)
+            tools = asyncio.run(client.list_tools())
+            self.assertIn("search_contacts", [t.name for t in tools])
+            res = asyncio.run(client.call_tool("search_contacts", {"query": "Acme"}))
+            self.assertFalse(res.is_error)
+            odoo.call.assert_called_once()
+        finally:
+            uv_server.should_exit = True
+            thread.join(timeout=5.0)

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
+import json
 import logging
 from typing import Any
 
@@ -172,12 +175,85 @@ def build_mcp_server(
     return server
 
 
+def is_loopback_host(host: str) -> bool:
+    cleaned = (host or "").strip().lower()
+    if cleaned in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_mcp_server_settings(*, auth_secret: str, host: str) -> None:
+    if not (auth_secret or "").strip():
+        raise RuntimeError("Set AGENTERP_MCP_AUTH_SECRET before starting the MCP server.")
+    if not is_loopback_host(host):
+        raise RuntimeError(
+            f"Refusing to start MCP server on non-loopback host {host!r}. "
+            "AgentERP is a single-user local MVP; bind to 127.0.0.1, ::1, or localhost."
+        )
+
+
+class _BearerAuthMiddleware:
+    """Require `Authorization: Bearer <secret>` on every HTTP request (reads and writes)."""
+
+    def __init__(self, app: Any, secret: str) -> None:
+        self.app = app
+        self._expected = f"Bearer {secret}".encode()
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            headers = dict(scope.get("headers") or [])
+            provided = headers.get(b"authorization", b"")
+            if not hmac.compare_digest(provided, self._expected):
+                body = json.dumps({"error": "Unauthorized: missing or invalid MCP bearer token."}).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                            (b"www-authenticate", b"Bearer"),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
+def build_mcp_http_app(
+    server: MCPServer,
+    *,
+    auth_secret: str,
+    host: str = "127.0.0.1",
+    streamable_http_path: str = "/mcp",
+    json_response: bool = True,
+    stateless_http: bool = True,
+) -> Any:
+    validate_mcp_server_settings(auth_secret=auth_secret, host=host)
+    starlette_app = server.streamable_http_app(
+        streamable_http_path=streamable_http_path,
+        json_response=json_response,
+        stateless_http=stateless_http,
+        host=host,
+    )
+    return _BearerAuthMiddleware(starlette_app, auth_secret.strip())
+
+
 def run_mcp_server() -> None:
+    import uvicorn
+
     from agent_erp import config
 
     signing_key = config.mcp_signing_key()
     if not signing_key:
         raise RuntimeError("Set AGENTERP_MCP_SIGNING_KEY before starting the MCP server.")
+    auth_secret = config.mcp_auth_secret()
+    host = config.mcp_host()
+    validate_mcp_server_settings(auth_secret=auth_secret, host=host)
 
     odoo_client = OdooClient(
         config.odoo_url(),
@@ -185,13 +261,8 @@ def run_mcp_server() -> None:
         config.odoo_database(),
     )
     server = build_mcp_server(odoo_client, signing_key)
-    server.run(
-        transport="streamable-http",
-        host=config.mcp_host(),
-        port=config.mcp_port(),
-        stateless_http=True,
-        json_response=True,
-    )
+    app = build_mcp_http_app(server, auth_secret=auth_secret, host=host)
+    uvicorn.run(app, host=host, port=config.mcp_port())
 
 
 if __name__ == "__main__":

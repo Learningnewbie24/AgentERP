@@ -83,6 +83,10 @@ def mcp_signing_key() -> str:
     return _get("AGENTERP_MCP_SIGNING_KEY")
 
 
+def mcp_auth_secret() -> str:
+    return _get("AGENTERP_MCP_AUTH_SECRET")
+
+
 def mcp_host() -> str:
     return _get("AGENTERP_MCP_HOST", "127.0.0.1")
 

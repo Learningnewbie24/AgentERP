@@ -311,7 +311,14 @@ def _build_runtime(args: argparse.Namespace):
     _ensure_users(session_factory, user_id, approver_id)
 
     odoo_client = None if via_mcp else _configured_client()
-    mcp_manager = MCPConnectionManager([MCPConnection(name="odoo", target=config.mcp_url())]) if via_mcp else None
+    mcp_auth_secret = config.mcp_auth_secret() if via_mcp else ""
+    if via_mcp and not mcp_auth_secret:
+        raise CliError("Set AGENTERP_MCP_AUTH_SECRET in .env before starting the CLI in MCP mode.")
+    mcp_manager = (
+        MCPConnectionManager([MCPConnection(name="odoo", target=config.mcp_url(), auth_secret=mcp_auth_secret)])
+        if via_mcp
+        else None
+    )
     if mcp_manager is not None:
         mcp_manager.discover_tools(force_refresh=True)
     model_name = getattr(args, "model", None) or config.ollama_model()

@@ -330,7 +330,9 @@ class ConversationalAgent:
         if mcp_manager is not None:
             self.mcp_manager: MCPConnectionManager | None = mcp_manager
         elif mcp_client is not None:
-            self.mcp_manager = MCPConnectionManager([MCPConnection(name="default", target=mcp_client.target)])
+            self.mcp_manager = MCPConnectionManager(
+                [MCPConnection(name="default", target=mcp_client.target, auth_secret=mcp_client.auth_secret)]
+            )
         else:
             self.mcp_manager = None
 

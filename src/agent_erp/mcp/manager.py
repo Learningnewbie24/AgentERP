@@ -15,6 +15,7 @@ class MCPConnection:
     name: str
     target: str | object
     enabled: bool = True
+    auth_secret: str | None = None
 
 
 @dataclass(frozen=True)
@@ -95,10 +96,17 @@ class MCPConnectionManager:
         self._tools: dict[str, DiscoveredTool] = {}
         self._status: dict[str, str] = {}
         for conn in connections or []:
-            self.add_connection(conn.name, conn.target, enabled=conn.enabled)
+            self.add_connection(conn.name, conn.target, enabled=conn.enabled, auth_secret=conn.auth_secret)
 
-    def add_connection(self, name: str, target: str | object, *, enabled: bool = True) -> None:
-        self._connections[name] = MCPConnection(name=name, target=target, enabled=enabled)
+    def add_connection(
+        self,
+        name: str,
+        target: str | object,
+        *,
+        enabled: bool = True,
+        auth_secret: str | None = None,
+    ) -> None:
+        self._connections[name] = MCPConnection(name=name, target=target, enabled=enabled, auth_secret=auth_secret)
         self._status.setdefault(name, "configured")
 
     def remove_connection(self, name: str) -> None:
@@ -130,7 +138,7 @@ class MCPConnectionManager:
             if not conn.enabled:
                 self._status[conn.name] = "disabled"
                 continue
-            client = AgentERPMCPClient(conn.target, timeout_seconds=self._timeout_seconds)
+            client = AgentERPMCPClient(conn.target, timeout_seconds=self._timeout_seconds, auth_secret=conn.auth_secret)
             try:
                 raw_tools = await client.list_tools()
                 for tool in raw_tools:
@@ -183,7 +191,7 @@ class MCPConnectionManager:
         if approval_token is not None:
             payload["approval_token"] = approval_token
 
-        client = AgentERPMCPClient(conn.target, timeout_seconds=self._timeout_seconds)
+        client = AgentERPMCPClient(conn.target, timeout_seconds=self._timeout_seconds, auth_secret=conn.auth_secret)
         result = await client.call_tool(name, payload)
         return _parse_call_result(result)
 
