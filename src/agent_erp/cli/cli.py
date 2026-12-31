@@ -403,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
                         "api_key_configured": bool(config.api_key()),
                         "mcp_url": config.mcp_url(),
                         "mcp_signing_key_configured": bool(config.mcp_signing_key()),
+                        "mcp_auth_secret_configured": bool(config.mcp_auth_secret()),
                         "use_mcp": config.use_mcp(),
                         "registered_tool_count": len(TOOL_REGISTRY),
                     },

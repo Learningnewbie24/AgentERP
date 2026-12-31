@@ -42,20 +42,20 @@ See [docs/architecture.md](docs/architecture.md) for the full tool catalog, migr
    .\.venv\Scripts\python.exe -c "import secrets; print('AGENTERP_MCP_SIGNING_KEY=' + secrets.token_hex(32)); print('AGENTERP_MCP_AUTH_SECRET=' + secrets.token_hex(32))"
    ```
    Set `AGENTERP_DATABASE_URL`, `ODOO_URL`, `ODOO_API_KEY`, `ODOO_DATABASE`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `AGENTERP_MCP_SIGNING_KEY`, `AGENTERP_MCP_AUTH_SECRET`, and `AGENTERP_USE_MCP=true` in `.env`.
-3. **Create DB & run migrations** *(unverified in this session — PostgreSQL not running)*:
+3. **Create DB & run migrations** *(`alembic upgrade head` verified through `20261231_004` on local PostgreSQL)*:
    ```powershell
    createdb -U postgres -h 127.0.0.1 agent_erp
    .\.venv\Scripts\python.exe -m alembic upgrade head
    ```
-4. **Install optional Odoo addon** *(unverified against live Odoo 20 here)*:
+4. **Install optional Odoo addon** *(not yet installed on local Odoo 20; concurrent DB test still pending)*:
    Copy `odoo_addons/agent_erp_idempotency/` into your Odoo addons path and install it to enforce unique `x_agent_erp_operation_key` values on `purchase.order` via Odoo 20 `models.Constraint`.
 5. **Create a limited Odoo user:**
    Do **not** use the Odoo admin account. Create a dedicated Odoo user granted only read/create/write access needed for the apps you use (no delete, no accounting posting, no admin rights) and put its API key in `ODOO_API_KEY`.
-6. **Start MCP server** *(Terminal 1; live startup unverified without PostgreSQL/Odoo)*:
+6. **Start MCP server** *(Terminal 1; live HTTP 401/200 + 67 tools + Odoo read verified)*:
    ```powershell
    .\.venv\Scripts\python.exe -m agent_erp.mcp.server
    ```
-7. **Start CLI in MCP mode** *(Terminal 2; live session unverified without Ollama/MCP/Odoo)*:
+7. **Start CLI in MCP mode** *(Terminal 2; requires `AGENTERP_MCP_AUTH_SECRET` in `.env`)*:
    ```powershell
    .\.venv\Scripts\python.exe -m agent_erp.cli agent --via-mcp
    ```
