@@ -620,3 +620,101 @@ class VendorPricePreconditionTests(unittest.TestCase):
         )
         self.assertEqual(out["status"], "AWAITING_APPROVAL")
         self.assertEqual(out["approval"]["preconditions"]["vendor_list_prices"], {"7": "10.0"})
+
+
+class StockPreconditionTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
+        with self.Session() as session:
+            session.add_all(
+                [
+                    User(id="cli-user", username="cli-user", role="requester", active=True),
+                    User(id="cli-approver", username="cli-approver", role="approver", active=True),
+                ]
+            )
+            session.commit()
+
+    def test_replenishment_proposal_sets_expected_min_qty(self):
+        from agent_erp.agent.deterministic_purchase import calculate_replenishment_proposal
+
+        proposal = calculate_replenishment_proposal(
+            low_stock_product={"id": 42, "qty_forecast": 3, "reordering_min_qty": 10, "reordering_max_qty": 25},
+            vendor_options=[
+                {
+                    "partner_id": [10, "Acme"],
+                    "price": 5.0,
+                    "min_qty": 1,
+                    "delay": 2,
+                    "uom_id": [1, "Units"],
+                    "currency_id": [1, "USD"],
+                }
+            ],
+        )
+        self.assertEqual(proposal["preconditions"]["expected_min_qty"], "10")
+
+    def test_assistant_sets_expected_min_qty_from_low_stock_observation(self):
+        def _odoo_call(model: str, _method: str, _payload: dict):
+            if model == "stock.warehouse.orderpoint":
+                return [
+                    {
+                        "id": 1,
+                        "product_id": [7, "Bolt"],
+                        "product_min_qty": 10.0,
+                        "product_max_qty": 25.0,
+                        "qty_forecast": 2.0,
+                        "warehouse_id": [1, "WH"],
+                        "location_id": [8, "WH/Stock"],
+                    }
+                ]
+            if model == "product.product":
+                return [
+                    {
+                        "id": 7,
+                        "name": "Bolt",
+                        "virtual_available": 2.0,
+                        "qty_available": 2.0,
+                        "free_qty": 2.0,
+                        "uom_id": [1, "Units"],
+                        "default_code": "BOLT",
+                    }
+                ]
+            if model == "product.supplierinfo":
+                return [{"id": 1, "partner_id": [3, "Acme"], "price": 10.0, "min_qty": 1, "delay": 2}]
+            if model == "res.partner":
+                return [{"id": 3, "name": "Acme"}]
+            return []
+
+        odoo = Mock()
+        odoo.call.side_effect = _odoo_call
+        llm = FakeLLM(
+            [
+                json.dumps({"action": "tool", "tool": "list_low_stock_products", "arguments": {}}),
+                json.dumps(
+                    {
+                        "action": "tool",
+                        "tool": "create_draft_purchase_order",
+                        "arguments": {
+                            "vendor_id": 3,
+                            "company_id": 1,
+                            "currency_id": 1,
+                            "lines": [{"product_id": 7, "uom_id": 1, "quantity": 23, "unit_price": 10.0}],
+                        },
+                    }
+                ),
+            ]
+        )
+        agent = ConversationalAgent(self.Session, llm=llm, odoo_client=odoo, signing_key=TEST_KEY)
+        conv = agent.conversations.create("cli-user")
+        out = agent.handle_turn(
+            conversation_id=conv.id,
+            user_id="cli-user",
+            user_request="check low stock and draft a purchase order for Bolt from vendor 3",
+        )
+        self.assertEqual(out["status"], "AWAITING_APPROVAL")
+        self.assertEqual(float(out["approval"]["preconditions"]["expected_min_qty"]), 10.0)

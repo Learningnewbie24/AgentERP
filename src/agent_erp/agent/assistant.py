@@ -571,6 +571,37 @@ class ConversationalAgent:
                     break
         return prices
 
+    def _extract_expected_min_qty(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        observations: list[dict[str, Any]],
+    ) -> float | None:
+        """Capture reordering_min_qty from observed low-stock results when proposing a PO."""
+        if tool_name != "create_draft_purchase_order":
+            return None
+        line_pids = {
+            line["product_id"]
+            for line in (arguments.get("lines") or [])
+            if isinstance(line, dict) and isinstance(line.get("product_id"), int)
+        }
+        if not line_pids:
+            return None
+        for obs in observations:
+            if obs.get("tool") != "list_low_stock_products":
+                continue
+            res = obs.get("result") or {}
+            for prod in res.get("products") or []:
+                if not isinstance(prod, dict):
+                    continue
+                if prod.get("id") in line_pids:
+                    raw = prod.get("reordering_min_qty")
+                    if raw is None:
+                        raw = prod.get("product_min_qty")
+                    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+                        return float(raw)
+        return None
+
     def handle_turn(
         self,
         *,
@@ -720,6 +751,9 @@ class ConversationalAgent:
                 }
                 if vendor_list_prices:
                     preconditions["vendor_list_prices"] = vendor_list_prices
+                expected_min_qty = self._extract_expected_min_qty(tool_name, arguments, observations)
+                if expected_min_qty is not None:
+                    preconditions["expected_min_qty"] = expected_min_qty
 
                 return self._start_write_execution(
                     conversation_id=conversation_id,

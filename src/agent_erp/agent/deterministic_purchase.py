@@ -66,7 +66,7 @@ def calculate_replenishment_proposal(
     currency = best.get("currency_id")
     resolved_currency_id = currency[0] if isinstance(currency, list) and currency else (currency or currency_id)
 
-    return {
+    result: dict[str, Any] = {
         "needs_order": True,
         "product_id": product_id,
         "shortage": format(shortage, "f"),
@@ -87,3 +87,6 @@ def calculate_replenishment_proposal(
             ],
         },
     }
+    if min_qty > 0:
+        result["preconditions"] = {"expected_min_qty": format(min_qty, "f")}
+    return result
