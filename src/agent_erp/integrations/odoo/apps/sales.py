@@ -7,7 +7,6 @@ from typing import Any
 from agent_erp.integrations.odoo.client import OdooAPIError, OdooClient
 
 from .common import (
-    bounded_limit,
     create_and_verify,
     ensure_draft_state,
     iso_date,
@@ -16,6 +15,7 @@ from .common import (
     positive_float,
     positive_int,
     search_read,
+    search_read_page,
     selection_value,
     update_and_verify,
 )
@@ -54,7 +54,13 @@ def search_sales_orders(
     query: str = "",
     partner_id: int | None = None,
     state: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if query.strip():
@@ -63,17 +69,22 @@ def search_sales_orders(
         domain.append(["partner_id", "=", positive_int(partner_id, "partner_id")])
     if state is not None:
         domain.append(["state", "=", selection_value(state, "state", SALE_ORDER_STATES)])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(
+    rows, meta = search_read_page(
         client,
         "sale.order",
         domain=domain,
-        fields=SALE_ORDER_FIELDS,
-        limit=bounded_limit(limit),
-        order="date_order desc",
+        allowed_fields=SALE_ORDER_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        default_order="date_order desc",
+        fields=fields,
+        filters=filters,
+        date_field="date_order",
+        date_from=date_from,
+        date_to=date_to,
     )
-    return {"tool": "search_sales_orders", "orders": rows}
+    return {"tool": "search_sales_orders", "orders": rows, "meta": meta}
 
 
 def get_sales_order(client: OdooClient, *, order_id: int) -> dict[str, Any]:

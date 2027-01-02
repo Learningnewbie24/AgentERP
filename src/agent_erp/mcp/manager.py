@@ -9,8 +9,11 @@ from typing import Any
 
 import httpx2
 
+from agent_erp.errors import DEFAULT_READ_RETRY, RetryPolicy, classify_error
 from agent_erp.integrations.odoo.client import (
+    OdooRateLimitError,
     OdooTimeoutError,
+    OdooTransportError,
     OdooUnknownOutcomeError,
     OdooVerificationError,
 )
@@ -98,10 +101,14 @@ def _raise_structured_error(res: Any) -> None:
             message = str(payload.get("message") or raw_text)
             if error_type in {"OdooTimeoutError", "TimeoutError"}:
                 raise OdooTimeoutError(message)
+            if error_type == "OdooRateLimitError":
+                raise OdooRateLimitError(message)
             if error_type == "OdooVerificationError":
                 raise OdooVerificationError(message)
             if outcome == "UNKNOWN" or error_type == "OdooUnknownOutcomeError":
                 raise OdooUnknownOutcomeError(message)
+            if error_type == "OdooTransportError":
+                raise OdooTransportError(message)
             if error_type == "PermissionError":
                 raise PermissionError(message)
             raise RuntimeError(message)
@@ -130,9 +137,16 @@ def _parse_call_result(res: Any) -> dict[str, Any]:
 class MCPConnectionManager:
     """Manages MCP server connections, dynamic `list_tools()` discovery, and call routing."""
 
-    def __init__(self, connections: list[MCPConnection] | None = None, *, timeout_seconds: float = 30.0) -> None:
+    def __init__(
+        self,
+        connections: list[MCPConnection] | None = None,
+        *,
+        timeout_seconds: float = 30.0,
+        retry_policy: RetryPolicy = DEFAULT_READ_RETRY,
+    ) -> None:
         self._connections: dict[str, MCPConnection] = {}
         self._timeout_seconds = timeout_seconds
+        self._retry_policy = retry_policy
         self._tools: dict[str, DiscoveredTool] = {}
         self._status: dict[str, str] = {}
         for conn in connections or []:
@@ -231,16 +245,34 @@ class MCPConnectionManager:
         if approval_token is not None:
             payload["approval_token"] = approval_token
 
-        client = AgentERPMCPClient(conn.target, timeout_seconds=self._timeout_seconds, auth_secret=conn.auth_secret)
-        try:
-            result = await client.call_tool(name, payload)
-        except (TimeoutError, ConnectionError, httpx2.TimeoutException, httpx2.TransportError) as error:
-            if approval_token is not None:
-                raise OdooUnknownOutcomeError(
-                    f"MCP transport failed during write {name!r} ({type(error).__name__}); outcome unknown."
-                ) from error
-            raise
-        return _parse_call_result(result)
+        is_write = (approval_token is not None) or (not tool.is_read_only)
+        max_attempts = 1 if is_write else max(1, self._retry_policy.max_attempts)
+        last_error: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            client = AgentERPMCPClient(conn.target, timeout_seconds=self._timeout_seconds, auth_secret=conn.auth_secret)
+            try:
+                result = await client.call_tool(name, payload)
+                return _parse_call_result(result)
+            except (TimeoutError, ConnectionError, httpx2.TimeoutException, httpx2.TransportError) as error:
+                if is_write:
+                    raise OdooUnknownOutcomeError(
+                        f"MCP transport failed during write {name!r} ({type(error).__name__}); outcome unknown."
+                    ) from error
+                last_error = error
+                info = classify_error(error, is_write=False)
+                if not self._retry_policy.should_retry(info, attempt=attempt, is_write=False):
+                    raise
+                await asyncio.sleep(self._retry_policy.delay_for(attempt))
+            except (OdooRateLimitError, OdooTimeoutError, OdooTransportError) as error:
+                if is_write:
+                    raise
+                last_error = error
+                info = classify_error(error, is_write=False)
+                if not self._retry_policy.should_retry(info, attempt=attempt, is_write=False):
+                    raise
+                await asyncio.sleep(self._retry_policy.delay_for(attempt))
+        assert last_error is not None
+        raise last_error
 
     def call_tool(
         self,

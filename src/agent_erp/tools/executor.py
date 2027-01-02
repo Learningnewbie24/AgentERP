@@ -29,6 +29,7 @@ from agent_erp.integrations.odoo.tools import (
 from agent_erp.security.approval_context import validate_approval_token
 
 from .registry import TOOL_REGISTRY
+from .responses import standardize_tool_response
 
 Handler = Callable[..., dict[str, Any]]
 
@@ -124,7 +125,7 @@ def execute_tool(
     if contract.risk_level == "read":
         handlers = _build_read_handlers(catalog)
         handler = handlers[tool_name]
-        return handler(odoo_client, **arguments)
+        return standardize_tool_response(tool_name, handler(odoo_client, **arguments), arguments=arguments)
 
     if not signing_key or not approval_token:
         raise PermissionError(f"Write tool {tool_name!r} requires a valid signed approval token.")
@@ -138,11 +139,12 @@ def execute_tool(
             tool_name=tool_name,
             tool_version=contract.version,
         )
-        return create_draft_purchase_order(
+        raw_po = create_draft_purchase_order(
             odoo_client,
             operation_key=context.operation_key,
             arguments=normalized,
         )
+        return standardize_tool_response(tool_name, raw_po, arguments=normalized)
 
     validate_approval_token(
         signing_key,
@@ -152,4 +154,4 @@ def execute_tool(
         tool_version=contract.version,
     )
     handler = WRITE_HANDLERS[tool_name]
-    return handler(odoo_client, **arguments)
+    return standardize_tool_response(tool_name, handler(odoo_client, **arguments), arguments=arguments)

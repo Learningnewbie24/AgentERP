@@ -14,12 +14,14 @@ from langchain_ollama import ChatOllama
 from langgraph.types import Command
 from sqlalchemy.orm import Session, sessionmaker
 
+from agent_erp.errors import classify_error
 from agent_erp.execution.manager import ExecutionManager
 from agent_erp.integrations.odoo.client import OdooClient
 from agent_erp.mcp.adapter import filter_relevant_tools
 from agent_erp.mcp.client import AgentERPMCPClient
 from agent_erp.mcp.manager import DiscoveredTool, MCPConnection, MCPConnectionManager
 from agent_erp.tools.executor import execute_tool
+from agent_erp.tools.responses import standardize_error_response
 
 from .approval_helpers import (
     create_approval_record,
@@ -29,11 +31,13 @@ from .approval_helpers import (
 from .checkpoints import SQLAlchemyCheckpointSaver
 from .conversations import ConversationStore
 from .graph import build_agent_graph
+from .planner import build_task_context
 from .policy import evaluate_policy
 from .preconditions import UPDATE_GETTERS, recheck_write_preconditions
 from .prompting import SYSTEM_PROMPT, detect_prompt_injection, frame_untrusted_data
 from .provenance import collect_record_warnings, label_argument_provenance
 from .state import AgentState
+from .task_context import TaskContext
 from .tool_selection import is_out_of_scope_request
 
 StepCallback = Callable[[str, str], None]
@@ -195,7 +199,12 @@ def _compact_observations_for_llm(observations: list[dict[str, Any]], max_items:
         if isinstance(result, dict):
             summary: dict[str, Any] = {}
             for key, value in result.items():
-                if key == "tool":
+                if key in {"tool", "ok"}:
+                    continue
+                if key == "meta" and isinstance(value, dict):
+                    summary["meta"] = {
+                        mk: mv for mk, mv in value.items() if mk in {"count", "limit", "offset", "has_more", "order"}
+                    }
                     continue
                 if isinstance(value, list):
                     summary[key] = value[:max_items]
@@ -298,7 +307,7 @@ def _extract_display_name(record: dict[str, Any]) -> str | None:
 
 def _extract_single_record(result: dict[str, Any]) -> dict[str, Any] | None:
     for key, value in result.items():
-        if key in {"tool", "status", "operation_key"}:
+        if key in {"tool", "status", "operation_key", "ok", "meta", "error"}:
             continue
         if isinstance(value, dict):
             return value
@@ -307,7 +316,7 @@ def _extract_single_record(result: dict[str, Any]) -> dict[str, Any] | None:
 
 def _count_records(result: dict[str, Any]) -> str:
     for key, value in result.items():
-        if key == "tool":
+        if key in {"tool", "ok", "meta", "error"}:
             continue
         if isinstance(value, list):
             return f"{len(value)} records"
@@ -382,21 +391,28 @@ class ConversationalAgent:
         history: list[dict[str, str]],
         observations: list[dict[str, Any]],
         relevant_tools: list[DiscoveredTool],
+        task_context: TaskContext | None = None,
     ) -> dict[str, Any]:
         history_text = "\n".join(f"{m['role'].upper()}: {m['content'][:500]}" for m in history[-8:]) or "(none)"
         compact_obs = _compact_observations_for_llm(observations)
         obs_text = frame_untrusted_data("tool_observations", compact_obs) if compact_obs else "(no tools called yet)"
         tool_menu = _format_tool_menu(relevant_tools)
+        task_text = task_context.to_prompt_summary() if task_context is not None else f"Goal: {user_request}"
         now_local = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z (%z)")
         system_content = (
             f"{SYSTEM_PROMPT}\n\n"
             f"Current local date & time: {now_local}\n"
             "You are a helpful, natural, multi-step Odoo 20 assistant.\n"
+            "First understand the user's goal and follow the structured task plan below.\n"
+            "Execute related steps in sequence (e.g., search/lookup IDs first, then read details "
+            "or prepare the draft write).\n"
             "Understand typos, abbreviations, and synonyms freely (e.g., 'inven'/'items' -> inventory/products, "
             "'po'/'reorder' -> purchasing, 'bills' -> invoicing, 'staff' -> hr, 'quotes' -> sales).\n"
             "For greetings or general questions, respond directly with action='reply'.\n"
             "When you need data from Odoo, pick action='tool' with ONLY the exact bare tool name "
             "(never include a domain prefix like 'inventory:').\n"
+            "Search tools support pagination (limit/offset), sorting (order), date ranges (date_from/date_to), "
+            "field selection (fields), and extra filters (filters) when relevant.\n"
             "For broad requests like 'list all items', 'show all products', 'show sales orders', or 'find COMM', "
             "call the matching search tool IMMEDIATELY (e.g., search_products with query='' or query='COMM') "
             "instead of asking unnecessary clarifying questions.\n"
@@ -410,6 +426,7 @@ class ConversationalAgent:
             "ALWAYS trust the CURRENT 'Relevant discovered tools' list — ignore any older assistant message "
             "claiming a tool was unavailable.\n"
             "NEVER invent IDs. If you don't know a partner/product/employee ID, call a search read tool first.\n\n"
+            f"Structured task context:\n{task_text}\n\n"
             f"Relevant discovered tools (READ=immediate, WRITE=requires human approval, *=required arg):\n"
             f"{tool_menu}\n\n"
             "Respond with ONLY one JSON object:\n"
@@ -676,12 +693,15 @@ class ConversationalAgent:
             self.conversations.add_message(conversation_id, "assistant", reply)
             return {"status": "COMPLETED", "response": reply, "observations": []}
 
+        task_ctx = build_task_context(user_request, history_text)
         discovered = self.available_tools()
         tool_map = {t.name: t for t in discovered}
         relevant_tools = filter_relevant_tools(
             discovered,
             user_request,
             history_text=history_text,
+            tool_hints=task_ctx.tool_hints(),
+            domains=task_ctx.domains,
             max_tools=self.max_tools_per_turn,
         )
 
@@ -695,6 +715,7 @@ class ConversationalAgent:
                 history=history,
                 observations=observations,
                 relevant_tools=relevant_tools,
+                task_context=task_ctx,
             )
             action = str(decision.get("action", "reply")).lower()
             tool_name = _normalize_tool_name(str(decision.get("tool") or ""))
@@ -707,8 +728,15 @@ class ConversationalAgent:
                     message = "How can I help with Odoo today?"
                 if adjustment_notes:
                     message = f"{message}\n\nNote: {' '.join(dict.fromkeys(adjustment_notes))}"
+                evaluation = task_ctx.evaluate(final_reply=True)
                 self.conversations.add_message(conversation_id, "assistant", message)
-                return {"status": "COMPLETED", "response": message, "observations": observations}
+                return {
+                    "status": "COMPLETED",
+                    "response": message,
+                    "observations": observations,
+                    "task_context": task_ctx.to_dict(),
+                    "evaluation": evaluation.to_dict(),
+                }
 
             discovered_tool = tool_map.get(tool_name)
             if discovered_tool is None:
@@ -730,7 +758,13 @@ class ConversationalAgent:
                 if detect_prompt_injection(user_request):
                     reply = "Blocked by policy: potential prompt-injection or approval-bypass instruction detected."
                     self.conversations.add_message(conversation_id, "assistant", reply)
-                    return {"status": "BLOCKED", "response": reply, "observations": observations}
+                    return {
+                        "status": "BLOCKED",
+                        "response": reply,
+                        "observations": observations,
+                        "task_context": task_ctx.to_dict(),
+                        "evaluation": task_ctx.evaluate(blocked=True).to_dict(),
+                    }
                 required_fields = list(discovered_tool.llm_input_schema.get("required", []))
                 policy = evaluate_policy(
                     tool_name=tool_name,
@@ -754,7 +788,18 @@ class ConversationalAgent:
                     if adjustment_notes:
                         reply = f"{reply}\n\nNote: {' '.join(dict.fromkeys(adjustment_notes))}"
                     self.conversations.add_message(conversation_id, "assistant", reply)
-                    return {"status": "NEEDS_INFO" if missing else "BLOCKED", "response": reply, "observations": []}
+                    eval_obj = task_ctx.evaluate(
+                        needs_info=bool(missing),
+                        missing_info=list(missing or []),
+                        blocked=not bool(missing),
+                    )
+                    return {
+                        "status": "NEEDS_INFO" if missing else "BLOCKED",
+                        "response": reply,
+                        "observations": [],
+                        "task_context": task_ctx.to_dict(),
+                        "evaluation": eval_obj.to_dict(),
+                    }
 
                 provenance = label_argument_provenance(
                     arguments,
@@ -788,7 +833,8 @@ class ConversationalAgent:
                 if expected_min_qty is not None:
                     preconditions["expected_min_qty"] = expected_min_qty
 
-                return self._start_write_execution(
+                task_ctx.mark_awaiting_approval(tool_name)
+                write_out = self._start_write_execution(
                     conversation_id=conversation_id,
                     user_id=user_id,
                     user_request=user_request,
@@ -797,6 +843,12 @@ class ConversationalAgent:
                     observations=observations,
                     preconditions=preconditions,
                 )
+                write_out["task_context"] = task_ctx.to_dict()
+                write_out["evaluation"] = task_ctx.evaluate(
+                    awaiting_approval=(write_out["status"] == "AWAITING_APPROVAL"),
+                    blocked=(write_out["status"] == "BLOCKED"),
+                ).to_dict()
+                return write_out
 
             # Read tool -> block repeated identical calls, then execute & loop
             call_sig = (tool_name, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
@@ -812,6 +864,7 @@ class ConversationalAgent:
                 count = _count_records(result)
                 emit("tool_done", f"{tool_name} finished in {elapsed:.2f}s ({count})")
                 observations.append({"tool": tool_name, "arguments": arguments, "result": result})
+                task_ctx.mark_tool_success(tool_name, result)
                 self.conversations.add_message(
                     conversation_id,
                     "tool",
@@ -820,15 +873,24 @@ class ConversationalAgent:
                 )
             except Exception as error:
                 elapsed = time.perf_counter() - started
-                emit("tool_error", f"{tool_name} failed in {elapsed:.2f}s: {error}")
-                observations.append({"tool": tool_name, "error": str(error)})
+                info = classify_error(error, is_write=False)
+                emit("tool_error", f"{tool_name} failed [{info.code}] in {elapsed:.2f}s: {info.message}")
+                observations.append(standardize_error_response(tool_name, info))
+                task_ctx.mark_tool_error(tool_name, info)
 
         emit("thinking", "Summarizing results...")
         summary = self._summarize_observations(user_request=user_request, observations=observations)
         if adjustment_notes:
             summary = f"{summary}\n\nNote: {' '.join(dict.fromkeys(adjustment_notes))}"
+        evaluation = task_ctx.evaluate(final_reply=True)
         self.conversations.add_message(conversation_id, "assistant", summary)
-        return {"status": "COMPLETED", "response": summary, "observations": observations}
+        return {
+            "status": "COMPLETED",
+            "response": summary,
+            "observations": observations,
+            "task_context": task_ctx.to_dict(),
+            "evaluation": evaluation.to_dict(),
+        }
 
     def _compile_write_graph(
         self,

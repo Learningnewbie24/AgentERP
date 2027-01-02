@@ -7,14 +7,13 @@ from typing import Any
 from agent_erp.integrations.odoo.client import OdooAPIError, OdooClient
 
 from .common import (
-    bounded_limit,
     create_and_verify,
     iso_datetime,
     optional_text,
     positive_int,
     read_one,
     required_text,
-    search_read,
+    search_read_page,
     update_and_verify,
 )
 
@@ -41,6 +40,10 @@ def search_users(
     query: str = "",
     active_only: bool = True,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if active_only:
@@ -48,10 +51,18 @@ def search_users(
     if query.strip():
         q = query.strip()
         domain.extend(["|", ["name", "ilike", q], ["login", "ilike", q]])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(client, "res.users", domain=domain, fields=USER_FIELDS, limit=bounded_limit(limit))
-    return {"tool": "search_users", "users": rows}
+    rows, meta = search_read_page(
+        client,
+        "res.users",
+        domain=domain,
+        allowed_fields=USER_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        fields=fields,
+        filters=filters,
+    )
+    return {"tool": "search_users", "users": rows, "meta": meta}
 
 
 def search_employees(
@@ -61,6 +72,10 @@ def search_employees(
     department_id: int | None = None,
     active_only: bool = True,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if active_only:
@@ -69,10 +84,18 @@ def search_employees(
         domain.append(["name", "ilike", query.strip()])
     if department_id is not None:
         domain.append(["department_id", "=", positive_int(department_id, "department_id")])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(client, "hr.employee", domain=domain, fields=EMPLOYEE_FIELDS, limit=bounded_limit(limit))
-    return {"tool": "search_employees", "employees": rows}
+    rows, meta = search_read_page(
+        client,
+        "hr.employee",
+        domain=domain,
+        allowed_fields=EMPLOYEE_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        fields=fields,
+        filters=filters,
+    )
+    return {"tool": "search_employees", "employees": rows, "meta": meta}
 
 
 def get_employee(client: OdooClient, *, employee_id: int) -> dict[str, Any]:
@@ -83,30 +106,42 @@ def list_departments(client: OdooClient, *, query: str = "", limit: int = 50) ->
     domain: list[Any] = [["active", "=", True]]
     if query.strip():
         domain.append(["name", "ilike", query.strip()])
-    rows = search_read(client, "hr.department", domain=domain, fields=DEPARTMENT_FIELDS, limit=bounded_limit(limit))
-    return {"tool": "list_departments", "departments": rows}
+    rows, meta = search_read_page(client, "hr.department", domain=domain, allowed_fields=DEPARTMENT_FIELDS, limit=limit)
+    return {"tool": "list_departments", "departments": rows, "meta": meta}
 
 
 def search_attendance(
     client: OdooClient,
     *,
     employee_id: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if employee_id is not None:
         domain.append(["employee_id", "=", positive_int(employee_id, "employee_id")])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(
+    rows, meta = search_read_page(
         client,
         "hr.attendance",
         domain=domain,
-        fields=ATTENDANCE_FIELDS,
-        limit=bounded_limit(limit),
-        order="check_in desc",
+        allowed_fields=ATTENDANCE_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        default_order="check_in desc",
+        fields=fields,
+        filters=filters,
+        date_field="check_in",
+        date_from=date_from,
+        date_to=date_to,
+        date_is_datetime=True,
     )
-    return {"tool": "search_attendance", "records": rows}
+    return {"tool": "search_attendance", "records": rows, "meta": meta}
 
 
 def create_employee(

@@ -7,13 +7,12 @@ from typing import Any
 from agent_erp.integrations.odoo.client import OdooAPIError, OdooClient
 
 from .common import (
-    bounded_limit,
     create_and_verify,
     optional_text,
     positive_int,
     read_one,
     required_text,
-    search_read,
+    search_read_page,
     update_and_verify,
 )
 
@@ -40,6 +39,10 @@ def search_contacts(
     companies_only: bool = False,
     active_only: bool = True,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if active_only:
@@ -50,10 +53,18 @@ def search_contacts(
         domain.append(["name", "ilike", query.strip()])
     if email and email.strip():
         domain.append(["email", "ilike", email.strip()])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(client, "res.partner", domain=domain, fields=CONTACT_FIELDS, limit=bounded_limit(limit))
-    return {"tool": "search_contacts", "contacts": rows}
+    rows, meta = search_read_page(
+        client,
+        "res.partner",
+        domain=domain,
+        allowed_fields=CONTACT_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        fields=fields,
+        filters=filters,
+    )
+    return {"tool": "search_contacts", "contacts": rows, "meta": meta}
 
 
 def get_contact(client: OdooClient, *, contact_id: int) -> dict[str, Any]:

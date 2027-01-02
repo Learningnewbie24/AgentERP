@@ -16,6 +16,7 @@ from .common import (
     positive_int,
     read_one,
     search_read,
+    search_read_page,
     selection_value,
 )
 
@@ -78,7 +79,13 @@ def _search_moves(
     query: str = "",
     partner_id: int | None = None,
     state: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = [["move_type", "in", move_types]]
     if query.strip():
@@ -87,15 +94,22 @@ def _search_moves(
         domain.append(["partner_id", "=", positive_int(partner_id, "partner_id")])
     if state is not None:
         domain.append(["state", "=", selection_value(state, "state", MOVE_STATES)])
-    rows = search_read(
+    rows, meta = search_read_page(
         client,
         "account.move",
         domain=domain,
-        fields=MOVE_FIELDS,
-        limit=bounded_limit(limit),
-        order="invoice_date desc, id desc",
+        allowed_fields=MOVE_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        default_order="invoice_date desc, id desc",
+        fields=fields,
+        filters=filters,
+        date_field="invoice_date",
+        date_from=date_from,
+        date_to=date_to,
     )
-    return {"tool": tool_name, "records": rows}
+    return {"tool": tool_name, "records": rows, "meta": meta}
 
 
 def search_customer_invoices(
@@ -104,7 +118,13 @@ def search_customer_invoices(
     query: str = "",
     partner_id: int | None = None,
     state: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return _search_moves(
         client,
@@ -113,7 +133,13 @@ def search_customer_invoices(
         query=query,
         partner_id=partner_id,
         state=state,
+        date_from=date_from,
+        date_to=date_to,
         limit=limit,
+        offset=offset,
+        order=order,
+        fields=fields,
+        filters=filters,
     )
 
 
@@ -123,7 +149,13 @@ def search_vendor_bills(
     query: str = "",
     partner_id: int | None = None,
     state: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return _search_moves(
         client,
@@ -132,7 +164,13 @@ def search_vendor_bills(
         query=query,
         partner_id=partner_id,
         state=state,
+        date_from=date_from,
+        date_to=date_to,
         limit=limit,
+        offset=offset,
+        order=order,
+        fields=fields,
+        filters=filters,
     )
 
 

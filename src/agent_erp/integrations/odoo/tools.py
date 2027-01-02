@@ -235,9 +235,16 @@ def search_purchase_orders(
     query: str = "",
     partner_id: int | None = None,
     state: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    limit = _bounded_limit(limit)
+    from .apps.common import search_read_page
+
     domain: list[Any] = []
     if query.strip():
         domain.append(["name", "ilike", query.strip()])
@@ -249,17 +256,23 @@ def search_purchase_orders(
         if state not in PO_STATES:
             raise OdooAPIError(f"state must be one of: {', '.join(PO_STATES)}.")
         domain.append(["state", "=", state])
-    if not domain:
-        domain = [["id", ">", 0]]
 
-    rows = client.call(
+    rows, meta = search_read_page(
+        client,
         "purchase.order",
-        "search_read",
-        {"domain": domain, "fields": PO_FIELDS, "limit": limit, "offset": 0, "order": "date_order desc"},
+        domain=domain,
+        allowed_fields=PO_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        default_order="date_order desc",
+        fields=fields,
+        filters=filters,
+        date_field="date_order",
+        date_from=date_from,
+        date_to=date_to,
     )
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise OdooAPIError("Odoo returned malformed purchase-order records.")
-    return {"tool": "search_purchase_orders", "orders": rows}
+    return {"tool": "search_purchase_orders", "orders": rows, "meta": meta}
 
 
 def list_open_purchase_lines(

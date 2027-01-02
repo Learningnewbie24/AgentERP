@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from agent_erp.database.models import MCPUsedToken
+from agent_erp.errors import classify_error
 from agent_erp.integrations.odoo.client import (
     OdooClient,
     OdooTimeoutError,
@@ -26,6 +27,7 @@ from agent_erp.integrations.odoo.purchase import create_draft_purchase_order, va
 from agent_erp.security.approval_context import TOOL_VERSION, validate_approval_token
 from agent_erp.tools.executor import WRITE_HANDLERS, execute_tool
 from agent_erp.tools.registry import TOOL_REGISTRY, ToolContract
+from agent_erp.tools.responses import standardize_tool_response
 from agent_erp.tools.schemas import PurchaseOrderLine, build_tool_signature
 
 LOGGER = logging.getLogger("agent-erp.mcp")
@@ -33,18 +35,13 @@ LOGGER = logging.getLogger("agent-erp.mcp")
 _UNKNOWN_OUTCOME_ERRORS = (TimeoutError, OdooTimeoutError, OdooUnknownOutcomeError, OdooVerificationError)
 
 
-def _tool_error(error: Exception, *, outcome: str = "FAILED") -> ToolError:
-    """Encode structured error metadata inside ToolError so MCP clients preserve exact error types."""
-    return ToolError(
-        json.dumps(
-            {
-                "error_type": type(error).__name__,
-                "outcome": outcome,
-                "message": str(error),
-            },
-            ensure_ascii=False,
-        )
-    )
+def _tool_error(error: Exception, *, outcome: str | None = None, is_write: bool = False) -> ToolError:
+    """Encode normalized ErrorInfo inside ToolError so MCP clients preserve exact error semantics."""
+    info = classify_error(error, is_write=is_write)
+    payload = info.to_dict()
+    if outcome is not None:
+        payload["outcome"] = outcome
+    return ToolError(json.dumps(payload, ensure_ascii=False))
 
 
 class UsedTokenStore(Protocol):
@@ -165,13 +162,13 @@ def _register_typed_write_tool(
             return result
         except PermissionError as error:
             LOGGER.warning("MCP write rejected tool=%s: %s", name, error)
-            raise _tool_error(error, outcome="FAILED") from error
+            raise _tool_error(error, outcome="FAILED", is_write=True) from error
         except _UNKNOWN_OUTCOME_ERRORS as error:
             LOGGER.error("MCP write unknown outcome tool=%s error=%s", name, type(error).__name__)
-            raise _tool_error(error, outcome="UNKNOWN") from error
+            raise _tool_error(error, outcome="UNKNOWN", is_write=True) from error
         except Exception as error:
             LOGGER.error("MCP write failed tool=%s error=%s", name, type(error).__name__)
-            raise _tool_error(error, outcome="FAILED") from error
+            raise _tool_error(error, outcome="FAILED", is_write=True) from error
 
     write_wrapper.__name__ = name
     write_wrapper.__doc__ = contract.description
@@ -241,21 +238,22 @@ def build_mcp_server(
                 operation_key=context.operation_key,
                 arguments=normalized,
             )
+            standardized = standardize_tool_response("create_draft_purchase_order", result, arguments=normalized)
             LOGGER.info(
                 "MCP write completed execution_id=%s tool=create_draft_purchase_order status=%s",
                 context.execution_id,
-                result["status"],
+                standardized.get("status"),
             )
-            return result
+            return standardized
         except PermissionError as error:
             LOGGER.warning("MCP write rejected: %s", error)
-            raise _tool_error(error, outcome="FAILED") from error
+            raise _tool_error(error, outcome="FAILED", is_write=True) from error
         except _UNKNOWN_OUTCOME_ERRORS as error:
             LOGGER.error("MCP write unknown outcome: %s", type(error).__name__)
-            raise _tool_error(error, outcome="UNKNOWN") from error
+            raise _tool_error(error, outcome="UNKNOWN", is_write=True) from error
         except Exception as error:
             LOGGER.error("MCP write failed: %s", type(error).__name__)
-            raise _tool_error(error, outcome="FAILED") from error
+            raise _tool_error(error, outcome="FAILED", is_write=True) from error
 
     if include_all_tools:
         for name, contract in TOOL_REGISTRY.items():

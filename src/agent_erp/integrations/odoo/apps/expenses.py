@@ -10,7 +10,6 @@ from typing import Any
 from agent_erp.integrations.odoo.client import OdooAPIError, OdooClient
 
 from .common import (
-    bounded_limit,
     create_and_verify,
     ensure_draft_state,
     iso_date,
@@ -20,7 +19,7 @@ from .common import (
     positive_int,
     read_one,
     required_text,
-    search_read,
+    search_read_page,
     selection_value,
     update_and_verify,
 )
@@ -51,7 +50,13 @@ def search_expenses(
     query: str = "",
     employee_id: int | None = None,
     state: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if query.strip():
@@ -60,12 +65,22 @@ def search_expenses(
         domain.append(["employee_id", "=", positive_int(employee_id, "employee_id")])
     if state is not None:
         domain.append(["state", "=", selection_value(state, "state", EXPENSE_STATES)])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(
-        client, "hr.expense", domain=domain, fields=EXPENSE_FIELDS, limit=bounded_limit(limit), order="date desc"
+    rows, meta = search_read_page(
+        client,
+        "hr.expense",
+        domain=domain,
+        allowed_fields=EXPENSE_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        default_order="date desc",
+        fields=fields,
+        filters=filters,
+        date_field="date",
+        date_from=date_from,
+        date_to=date_to,
     )
-    return {"tool": "search_expenses", "expenses": rows}
+    return {"tool": "search_expenses", "expenses": rows, "meta": meta}
 
 
 def get_expense(client: OdooClient, *, expense_id: int) -> dict[str, Any]:

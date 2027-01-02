@@ -128,15 +128,19 @@ def filter_relevant_tools(
     user_request: str,
     *,
     history_text: str = "",
+    tool_hints: list[str] | tuple[str, ...] = (),
+    domains: list[str] | tuple[str, ...] = (),
     max_tools: int = 24,
 ) -> list[DiscoveredTool]:
-    """Rank discovered MCP tools by overlap with the request and recent conversation."""
+    """Rank discovered MCP tools by overlap with request, planned tool hints, domains, and history."""
     if len(tools) <= max_tools:
         return list(tools)
 
+    hint_set = set(tool_hints)
+    domain_set = set(domains)
     req_tokens = _tokens(user_request)
     hist_tokens = _tokens(history_text)
-    if not req_tokens and not hist_tokens:
+    if not req_tokens and not hist_tokens and not hint_set and not domain_set:
         # Broad/empty prompt: show primary search tools first
         reads = [t for t in tools if t.is_read_only]
         return reads[:max_tools]
@@ -151,6 +155,11 @@ def filter_relevant_tools(
         desc_tokens = _tokens(haystack)
 
         score = 0
+        if tool.name in hint_set:
+            score += 50
+        for dom in domain_set:
+            if f"[{dom}]" in tool.description.lower() or tool.title.lower().startswith(f"{dom}:"):
+                score += 8
         for tok in req_tokens:
             if tok in name_tokens:
                 score += 6

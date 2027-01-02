@@ -10,13 +10,12 @@ from typing import Any
 from agent_erp.integrations.odoo.client import OdooAPIError, OdooClient
 
 from .common import (
-    bounded_limit,
     create_and_verify,
     optional_text,
     positive_int,
     read_one,
     required_text,
-    search_read,
+    search_read_page,
     selection_value,
     update_and_verify,
 )
@@ -53,14 +52,28 @@ def search_open_positions(
     query: str = "",
     department_id: int | None = None,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = [["active", "=", True]]
     if query.strip():
         domain.append(["name", "ilike", query.strip()])
     if department_id is not None:
         domain.append(["department_id", "=", positive_int(department_id, "department_id")])
-    rows = search_read(client, "hr.job", domain=domain, fields=JOB_FIELDS, limit=bounded_limit(limit))
-    return {"tool": "search_open_positions", "positions": rows}
+    rows, meta = search_read_page(
+        client,
+        "hr.job",
+        domain=domain,
+        allowed_fields=JOB_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        fields=fields,
+        filters=filters,
+    )
+    return {"tool": "search_open_positions", "positions": rows, "meta": meta}
 
 
 def search_applicants(
@@ -70,6 +83,10 @@ def search_applicants(
     job_id: int | None = None,
     active_only: bool = True,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if active_only:
@@ -78,10 +95,18 @@ def search_applicants(
         domain.append(["partner_name", "ilike", query.strip()])
     if job_id is not None:
         domain.append(["job_id", "=", positive_int(job_id, "job_id")])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(client, "hr.applicant", domain=domain, fields=APPLICANT_FIELDS, limit=bounded_limit(limit))
-    return {"tool": "search_applicants", "applicants": rows}
+    rows, meta = search_read_page(
+        client,
+        "hr.applicant",
+        domain=domain,
+        allowed_fields=APPLICANT_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        fields=fields,
+        filters=filters,
+    )
+    return {"tool": "search_applicants", "applicants": rows, "meta": meta}
 
 
 def get_job_position(client: OdooClient, *, job_id: int) -> dict[str, Any]:

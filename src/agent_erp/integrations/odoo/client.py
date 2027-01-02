@@ -13,6 +13,8 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from agent_erp.errors import DEFAULT_READ_RETRY, RetryPolicy, run_with_retry
+
 PAGE_SIZE = 500
 MAX_DISCOVERY_ROWS = 100_000
 MAX_TOOL_LIMIT = 50
@@ -119,6 +121,10 @@ class OdooTimeoutError(OdooTransportError):
     """The ERP call exceeded its configured timeout."""
 
 
+class OdooRateLimitError(OdooTransportError):
+    """The ERP endpoint rate-limited the request (HTTP 429)."""
+
+
 class OdooUnknownOutcomeError(OdooAPIError):
     """The outcome of an ERP call could not be determined."""
 
@@ -134,6 +140,7 @@ class OdooClient:
         api_key: str,
         database: str | None = None,
         timeout: int = 30,
+        retry_policy: RetryPolicy = DEFAULT_READ_RETRY,
     ) -> None:
         parsed = urllib.parse.urlsplit(base_url.strip())
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -147,56 +154,44 @@ class OdooClient:
         self.api_key = api_key
         self.database = database
         self.timeout = timeout
+        self.retry_policy = retry_policy
 
     def call(self, model: str, method: str, payload: dict[str, Any]) -> Any:
         safe_read = method in READ_METHODS
-        attempts = 2 if safe_read else 1
-        last_error: Exception | None = None
+        url = f"{self.base_url}/json/2/{model}/{method}"
+        headers = {
+            "Authorization": f"bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "erp-agent-cli/0.2",
+        }
+        if self.database:
+            headers["X-Odoo-Database"] = self.database
+        data = json.dumps(payload).encode("utf-8")
 
-        for attempt in range(attempts):
-            url = f"{self.base_url}/json/2/{model}/{method}"
-            headers = {
-                "Authorization": f"bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "User-Agent": "erp-agent-cli/0.2",
-            }
-            if self.database:
-                headers["X-Odoo-Database"] = self.database
-            request = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
+        def _invoke_once() -> Any:
+            request = urllib.request.Request(url, data=data, headers=headers, method="POST")
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     body = response.read().decode("utf-8")
             except urllib.error.HTTPError as error:
                 body = error.read(1_000_000).decode("utf-8", errors="replace")
                 detail = _service_error_message(body)
-                if error.code in (401, 403):
-                    if error.code == 401:
-                        raise OdooAuthenticationError("Odoo authentication failed.") from None
+                if error.code == 401:
+                    raise OdooAuthenticationError("Odoo authentication failed.") from None
+                if error.code == 403:
                     raise OdooPermissionError(f"Odoo denied permission: {detail}") from None
                 if error.code == 404:
                     raise OdooRecordNotFoundError(f"Odoo record or endpoint was not found: {detail}") from None
+                if error.code == 429:
+                    raise OdooRateLimitError(f"Odoo rate-limited request (HTTP 429): {detail}") from None
                 if error.code in (408, 504):
                     raise OdooTimeoutError(f"Odoo returned HTTP {error.code}: {detail}") from None
-                if error.code >= 500 and attempt + 1 < attempts:
-                    last_error = OdooTransportError(f"Odoo returned HTTP {error.code}: {detail}")
-                    continue
                 if error.code == 400:
                     raise OdooValidationError(f"Odoo rejected the request: {detail}") from None
                 raise OdooTransportError(f"Odoo returned HTTP {error.code}: {detail}") from None
             except TimeoutError as error:
-                if attempt + 1 < attempts:
-                    last_error = OdooTimeoutError("Odoo request timed out.")
-                    continue
                 raise OdooTimeoutError("Odoo request timed out.") from error
             except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
-                if attempt + 1 < attempts:
-                    last_error = OdooTransportError("Could not reach Odoo.")
-                    continue
                 if not safe_read:
                     reason = getattr(error, "reason", error)
                     if not isinstance(reason, ConnectionRefusedError):
@@ -209,8 +204,7 @@ class OdooClient:
             except json.JSONDecodeError:
                 raise OdooUnknownOutcomeError("Odoo returned a response that was not valid JSON.") from None
 
-        if last_error is not None:
-            raise last_error
+        return run_with_retry(_invoke_once, is_write=not safe_read, policy=self.retry_policy)
 
 
 def _service_error_message(body: str) -> str:

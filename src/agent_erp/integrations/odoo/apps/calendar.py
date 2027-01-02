@@ -7,14 +7,13 @@ from typing import Any
 from agent_erp.integrations.odoo.client import OdooAPIError, OdooClient
 
 from .common import (
-    bounded_limit,
     create_and_verify,
     iso_datetime,
     optional_text,
     positive_int,
     read_one,
     required_text,
-    search_read,
+    search_read_page,
     selection_value,
     update_and_verify,
 )
@@ -41,24 +40,36 @@ def search_calendar_events(
     *,
     query: str = "",
     start_after: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if query.strip():
         domain.append(["name", "ilike", query.strip()])
     if start_after is not None:
         domain.append(["start", ">=", iso_datetime(start_after, "start_after")])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(
+    rows, meta = search_read_page(
         client,
         "calendar.event",
         domain=domain,
-        fields=EVENT_FIELDS,
-        limit=bounded_limit(limit),
-        order="start asc",
+        allowed_fields=EVENT_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        default_order="start asc",
+        fields=fields,
+        filters=filters,
+        date_field="start",
+        date_from=date_from,
+        date_to=date_to,
+        date_is_datetime=True,
     )
-    return {"tool": "search_calendar_events", "events": rows}
+    return {"tool": "search_calendar_events", "events": rows, "meta": meta}
 
 
 def get_calendar_event(client: OdooClient, *, event_id: int) -> dict[str, Any]:

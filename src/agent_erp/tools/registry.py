@@ -957,7 +957,142 @@ _CONTRACTS: tuple[ToolContract, ...] = (
     ),
 )
 
-TOOL_REGISTRY: dict[str, ToolContract] = {contract.name: contract for contract in _CONTRACTS}
+_SEARCH_TOOLS_WITH_OPTIONS = frozenset(
+    {
+        "search_purchase_orders",
+        "search_contacts",
+        "search_sales_orders",
+        "search_customer_invoices",
+        "search_vendor_bills",
+        "search_products",
+        "search_inventory_transfers",
+        "search_manufacturing_orders",
+        "search_projects",
+        "search_project_tasks",
+        "search_expenses",
+        "search_open_positions",
+        "search_applicants",
+        "search_users",
+        "search_employees",
+        "search_attendance",
+        "search_calendar_events",
+    }
+)
+
+_SEARCH_TOOLS_WITH_DATES = frozenset(
+    {
+        "search_purchase_orders",
+        "search_sales_orders",
+        "search_customer_invoices",
+        "search_vendor_bills",
+        "search_inventory_transfers",
+        "search_manufacturing_orders",
+        "search_project_tasks",
+        "search_expenses",
+        "search_attendance",
+        "search_calendar_events",
+    }
+)
+
+_EXTRA_SEARCH_PROPERTIES: dict[str, Any] = {
+    "offset": {"type": "integer", "minimum": 0, "maximum": 10000, "default": 0},
+    "order": {"type": "string", "description": "Sort clause like 'name asc' or 'id desc' (allowlisted fields only)."},
+    "fields": {"type": "array", "items": _STR, "description": "Subset of allowed fields to return ('id' always kept)."},
+    "filters": {
+        "type": "array",
+        "maxItems": 10,
+        "items": {
+            "type": "object",
+            "properties": {
+                "field": _STR,
+                "op": {
+                    "type": "string",
+                    "enum": ["=", "!=", "<", "<=", ">", ">=", "ilike", "not ilike", "in", "not in"],
+                },
+                "value": {},
+            },
+            "required": ["field", "op", "value"],
+        },
+        "description": "Extra validated filter clauses (allowlisted fields and operators only).",
+    },
+}
+
+_ENHANCED_DESCRIPTIONS: dict[str, str] = {
+    "list_low_stock_products": (
+        "Find products whose forecast stock is below reordering minimum. "
+        "Chain with get_vendor_options before drafting a purchase order."
+    ),
+    "get_vendor_options": (
+        "List verified supplier prices, MOQs, and lead times for a product_id. Use before create_draft_purchase_order."
+    ),
+    "search_contacts": (
+        "Search Odoo contacts/companies by partial name or email with pagination, sorting, field selection, "
+        "and filters. Use first to find contact_id/partner_id/vendor_id before updating or creating orders."
+    ),
+    "search_products": (
+        "Search product variants by partial name with pagination, sorting, field selection, and filters. "
+        "Use first to resolve product_id before creating sales, purchase, or transfer drafts."
+    ),
+    "search_users": (
+        "Search Odoo user accounts (safe fields: id, name, login, email, partner_id, company_id) "
+        "with pagination, sorting, field selection, and filters. Use before creating an employee for a user."
+    ),
+    "search_employees": (
+        "Search active employees by partial name or department with pagination, sorting, field selection, "
+        "and filters. Use first to resolve employee_id before updating or logging expenses/attendance."
+    ),
+    "create_draft_purchase_order": (
+        "Create one approved draft PO (never confirms or sends). Requires vendor_id, company_id, currency_id, "
+        "and lines[{product_id, uom_id, quantity, unit_price}]. Lookup IDs via search/vendor tools first."
+    ),
+    "update_contact": (
+        "Update an existing contact (requires approval). Lookup contact_id with search_contacts first; "
+        'pass "" to clear an optional text field.'
+    ),
+    "update_product": (
+        "Update a product template (requires approval). Use product_template_id (not variant ID); "
+        'pass "" to clear optional text fields.'
+    ),
+}
+
+
+def _enrich_contract(contract: ToolContract) -> ToolContract:
+    description = _ENHANCED_DESCRIPTIONS.get(contract.name, contract.description)
+    input_schema = contract.input_schema
+    if contract.name in _SEARCH_TOOLS_WITH_OPTIONS:
+        props = dict(input_schema.get("properties", {}))
+        if contract.name in _SEARCH_TOOLS_WITH_DATES:
+            props.setdefault("date_from", {"type": "string", "description": "Inclusive start date/datetime (ISO)."})
+            props.setdefault("date_to", {"type": "string", "description": "Inclusive end date/datetime (ISO)."})
+        for k, v in _EXTRA_SEARCH_PROPERTIES.items():
+            props.setdefault(k, v)
+        input_schema = {**input_schema, "properties": props}
+        if contract.name not in _ENHANCED_DESCRIPTIONS:
+            suffix = " Supports pagination (limit/offset), sorting (order), field selection, and extra filters."
+            if contract.name in _SEARCH_TOOLS_WITH_DATES:
+                suffix = (
+                    " Supports date ranges (date_from/date_to), pagination (limit/offset), "
+                    "sorting (order), field selection, and extra filters."
+                )
+            description = description.rstrip(".") + "." + suffix
+    if description == contract.description and input_schema is contract.input_schema:
+        return contract
+    return ToolContract(
+        name=contract.name,
+        version=contract.version,
+        description=description,
+        input_schema=input_schema,
+        output_schema=contract.output_schema,
+        erp_domain=contract.erp_domain,
+        risk_level=contract.risk_level,
+        required_permissions=contract.required_permissions,
+        classification=contract.classification,
+        preconditions=contract.preconditions,
+        idempotency=contract.idempotency,
+    )
+
+
+TOOL_REGISTRY: dict[str, ToolContract] = {contract.name: _enrich_contract(contract) for contract in _CONTRACTS}
 
 
 def list_tools(*, domain: str | None = None, risk_level: str | None = None) -> list[ToolContract]:

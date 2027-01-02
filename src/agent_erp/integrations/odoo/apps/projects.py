@@ -7,14 +7,13 @@ from typing import Any
 from agent_erp.integrations.odoo.client import OdooAPIError, OdooClient
 
 from .common import (
-    bounded_limit,
     create_and_verify,
     iso_date,
     optional_text,
     positive_int,
     read_one,
     required_text,
-    search_read,
+    search_read_page,
     selection_value,
     update_and_verify,
 )
@@ -44,16 +43,28 @@ def search_projects(
     query: str = "",
     active_only: bool = True,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if active_only:
         domain.append(["active", "=", True])
     if query.strip():
         domain.append(["name", "ilike", query.strip()])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(client, "project.project", domain=domain, fields=PROJECT_FIELDS, limit=bounded_limit(limit))
-    return {"tool": "search_projects", "projects": rows}
+    rows, meta = search_read_page(
+        client,
+        "project.project",
+        domain=domain,
+        allowed_fields=PROJECT_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        fields=fields,
+        filters=filters,
+    )
+    return {"tool": "search_projects", "projects": rows, "meta": meta}
 
 
 def search_project_tasks(
@@ -62,7 +73,13 @@ def search_project_tasks(
     query: str = "",
     project_id: int | None = None,
     active_only: bool = True,
+    date_from: str | None = None,
+    date_to: str | None = None,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if active_only:
@@ -71,10 +88,21 @@ def search_project_tasks(
         domain.append(["project_id", "=", positive_int(project_id, "project_id")])
     if query.strip():
         domain.append(["name", "ilike", query.strip()])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(client, "project.task", domain=domain, fields=TASK_FIELDS, limit=bounded_limit(limit))
-    return {"tool": "search_project_tasks", "tasks": rows}
+    rows, meta = search_read_page(
+        client,
+        "project.task",
+        domain=domain,
+        allowed_fields=TASK_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        fields=fields,
+        filters=filters,
+        date_field="date_deadline",
+        date_from=date_from,
+        date_to=date_to,
+    )
+    return {"tool": "search_project_tasks", "tasks": rows, "meta": meta}
 
 
 def get_project_task(client: OdooClient, *, task_id: int) -> dict[str, Any]:

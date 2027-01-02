@@ -17,6 +17,7 @@ from .common import (
     read_one,
     required_text,
     search_read,
+    search_read_page,
     selection_value,
     update_and_verify,
 )
@@ -75,16 +76,28 @@ def search_products(
     query: str = "",
     active_only: bool = True,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if active_only:
         domain.append(["active", "=", True])
     if query.strip():
         domain.append(["name", "ilike", query.strip()])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(client, "product.product", domain=domain, fields=PRODUCT_VARIANT_FIELDS, limit=limit)
-    return {"tool": "search_products", "products": rows}
+    rows, meta = search_read_page(
+        client,
+        "product.product",
+        domain=domain,
+        allowed_fields=PRODUCT_VARIANT_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        fields=fields,
+        filters=filters,
+    )
+    return {"tool": "search_products", "products": rows, "meta": meta}
 
 
 def get_product(client: OdooClient, *, product_id: int) -> dict[str, Any]:
@@ -122,7 +135,13 @@ def search_inventory_transfers(
     query: str = "",
     state: str | None = None,
     partner_id: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     limit: int = 20,
+    offset: int = 0,
+    order: str | None = None,
+    fields: list[str] | None = None,
+    filters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     domain: list[Any] = []
     if query.strip():
@@ -131,10 +150,23 @@ def search_inventory_transfers(
         domain.append(["state", "=", selection_value(state, "state", PICKING_STATES)])
     if partner_id is not None:
         domain.append(["partner_id", "=", positive_int(partner_id, "partner_id")])
-    if not domain:
-        domain = [["id", ">", 0]]
-    rows = search_read(client, "stock.picking", domain=domain, fields=PICKING_FIELDS, limit=limit, order="id desc")
-    return {"tool": "search_inventory_transfers", "transfers": rows}
+    rows, meta = search_read_page(
+        client,
+        "stock.picking",
+        domain=domain,
+        allowed_fields=PICKING_FIELDS,
+        limit=limit,
+        offset=offset,
+        order=order,
+        default_order="id desc",
+        fields=fields,
+        filters=filters,
+        date_field="scheduled_date",
+        date_from=date_from,
+        date_to=date_to,
+        date_is_datetime=True,
+    )
+    return {"tool": "search_inventory_transfers", "transfers": rows, "meta": meta}
 
 
 def list_warehouses_and_locations(client: OdooClient, *, limit: int = 50) -> dict[str, Any]:
